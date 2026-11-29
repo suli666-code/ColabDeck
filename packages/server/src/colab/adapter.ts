@@ -1,19 +1,22 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type {
-  AcceleratorModel,
-  BackgroundExecResult,
-  CcuInfo,
-  DriveChannel,
-  DriveEntry,
-  RuntimeInstance,
-  RuntimeOwnership,
-  RuntimeShape,
-  RuntimeSpecInfo,
-  RuntimeVariant,
-  TelemetrySnapshot,
+import {
+  REFERENCE_CCU_RATES,
+  type AcceleratorModel,
+  type BackgroundExecResult,
+  type CcuInfo,
+  type DriveChannel,
+  type DriveEntry,
+  type RuntimeInstance,
+  type RuntimeOwnership,
+  type RuntimeShape,
+  type RuntimeSpecInfo,
+  type RuntimeVariant,
+  type SubscriptionTier,
+  type TelemetrySnapshot,
 } from '@colab-deck/shared';
 import type { AccountManager } from '../auth/manager.js';
+import { COLAB_RUNTIME_SCOPE } from '../auth/oauth.js';
 import type { ColabDeckDb } from '../db/sqlite.js';
 import { ColabApiError } from './errors.js';
 import {
@@ -47,6 +50,7 @@ export interface ColabBackendAdapter {
   readonly isMock: boolean;
 
   getUserInfo(accountId: string, activeAccelerators: AcceleratorModel[]): Promise<CcuInfo>;
+  getSubscription?(accountId: string): Promise<SubscriptionTier>;
   listRuntimeSpecs(accountId: string): Promise<RuntimeSpecInfo[]>;
   listRuntimes(accountId: string): Promise<DiscoveredRuntimeRecord[]>;
   assignRuntime(
@@ -178,6 +182,12 @@ function isFallbackContentsError(err: unknown): boolean {
   return status === 400 || status === 403 || status === 404 || status === 405 || status === 500;
 }
 
+function isPublicRuntimeQuotaError(err: unknown): boolean {
+  return err instanceof ColabApiError &&
+    err.code === 'INTERNAL_ERROR' &&
+    /Application Default Credentials|quota project/i.test(err.message);
+}
+
 export class LiveColabAdapter implements ColabBackendAdapter {
   readonly isMock = false;
   private readonly db: ColabDeckDb;
@@ -244,19 +254,69 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     };
   }
 
+  private async getRuntimeAccessToken(accountId: string): Promise<string> {
+    const account = this.accounts.getAccount(accountId);
+    if (account && account.scopes.length > 0 && !account.scopes.includes(COLAB_RUNTIME_SCOPE)) {
+      const message = '此账号需要重新授权 Colab Runtime 权限（cloud-platform scope），请重新登录 Google 账号';
+      this.accounts.requireReauthentication(accountId, message);
+      throw new ColabApiError('REAUTH_REQUIRED', message, 401, { accountId });
+    }
+    return this.accounts.getValidAccessToken(accountId);
+  }
+
   async getUserInfo(accountId: string, activeAccelerators: AcceleratorModel[]): Promise<CcuInfo> {
     const token = await this.accounts.getValidAccessToken(accountId);
-    return this.v1.getUserInfo(token, activeAccelerators);
+    try {
+      return await this.v1.getUserInfo(token, activeAccelerators);
+    } catch (err) {
+      if (!(err instanceof ColabApiError) || err.code !== 'REAUTH_REQUIRED') throw err;
+      const refreshed = await this.accounts.getValidAccessToken(accountId, true);
+      return this.v1.getUserInfo(refreshed, activeAccelerators);
+    }
+  }
+
+  async getSubscription(accountId: string): Promise<SubscriptionTier> {
+    const token = await this.getRuntimeAccessToken(accountId);
+    return this.v2.getSubscription(token);
   }
 
   async listRuntimeSpecs(accountId: string): Promise<RuntimeSpecInfo[]> {
-    const token = await this.accounts.getValidAccessToken(accountId);
-    return this.v2.listRuntimeSpecs(token);
+    const token = await this.getRuntimeAccessToken(accountId);
+    try {
+      return await this.v2.listRuntimeSpecs(token);
+    } catch (err) {
+      if (!isPublicRuntimeQuotaError(err)) throw err;
+      // The tunnel API has no separate specs endpoint. The CCU response still
+      // provides the account's eligible accelerator list for the UI.
+      const eligible = this.accounts.getAccount(accountId)?.ccu?.eligibleAccelerators ?? ['CPU'];
+      const labels: Record<AcceleratorModel, string> = {
+        A100: 'NVIDIA A100-SXM4 (40GB)',
+        L4: 'NVIDIA L4 (24GB)',
+        T4: 'NVIDIA Tesla T4 (16GB)',
+        V5E1: 'Google Cloud TPU v5e-1',
+        V28: 'Google Cloud TPU v2-8',
+        CPU: 'Standard CPU Runtime',
+      };
+      const vram: Record<AcceleratorModel, number> = { A100: 40, L4: 24, T4: 16, V5E1: 16, V28: 64, CPU: 0 };
+      return eligible.map((accelerator) => ({
+        variant: accelerator === 'CPU' ? 'DEFAULT' : accelerator === 'V5E1' || accelerator === 'V28' ? 'TPU' : 'GPU',
+        accelerator,
+        availableShapes: ['SHAPE_STANDARD'],
+        estimatedCcuPerHour: REFERENCE_CCU_RATES[accelerator],
+        vramGb: vram[accelerator],
+        label: labels[accelerator],
+      }));
+    }
   }
 
   async listRuntimes(accountId: string): Promise<DiscoveredRuntimeRecord[]> {
-    const token = await this.accounts.getValidAccessToken(accountId);
-    return this.v2.listRuntimes(token);
+    const token = await this.getRuntimeAccessToken(accountId);
+    try {
+      return await this.v2.listRuntimes(token);
+    } catch (err) {
+      if (!isPublicRuntimeQuotaError(err)) throw err;
+      return this.v2.listRuntimesViaTunnel(token);
+    }
   }
 
   async assignRuntime(
@@ -268,16 +328,26 @@ export class LiveColabAdapter implements ColabBackendAdapter {
       requestId?: string;
     },
   ): Promise<ColabRuntimeRecord> {
-    const token = await this.accounts.getValidAccessToken(accountId);
-    return this.v2.assignRuntime(token, params);
+    const token = await this.getRuntimeAccessToken(accountId);
+    try {
+      return await this.v2.assignRuntime(token, params);
+    } catch (err) {
+      if (!isPublicRuntimeQuotaError(err)) throw err;
+      return this.v2.assignRuntimeViaTunnel(token, params);
+    }
   }
 
   async refreshRuntimeConnection(
     accountId: string,
     runtimeId: string,
   ): Promise<ColabRuntimeRecord> {
-    const token = await this.accounts.getValidAccessToken(accountId);
-    return this.v2.getRuntime(token, runtimeId);
+    const token = await this.getRuntimeAccessToken(accountId);
+    try {
+      return await this.v2.getRuntime(token, runtimeId);
+    } catch (err) {
+      if (!isPublicRuntimeQuotaError(err)) throw err;
+      return this.v2.refreshRuntimeViaTunnel(token, runtimeId);
+    }
   }
 
   async deleteRuntime(
@@ -285,9 +355,21 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     runtimeId: string,
     proxyContext?: { baseUrl: string; proxyToken: string },
   ): Promise<void> {
-    const token = await this.accounts.getValidAccessToken(accountId);
+    const token = await this.getRuntimeAccessToken(accountId);
     await this.kernels.close(runtimeId);
-    await this.v2.deleteRuntime(token, runtimeId, proxyContext);
+    try {
+      await this.v2.deleteRuntime(token, runtimeId, proxyContext);
+    } catch (err) {
+      const publicDeleteRejected = err instanceof ColabApiError &&
+        err.code === 'INTERNAL_ERROR' &&
+        (err.details?.status === 400 || isPublicRuntimeQuotaError(err));
+      if (!publicDeleteRejected) throw err;
+      // Tunnel-created runtimes use the endpoint as their local id. For a
+      // public-API runtime, resolve the endpoint saved alongside the runtime
+      // before asking the tunnel API to release it.
+      const endpoint = this.db.getManagedRuntimeRow(runtimeId)?.endpoint || runtimeId;
+      await this.v2.deleteRuntimeViaTunnel(token, endpoint);
+    }
   }
 
   async onRuntimeConnected(runtime: RuntimeInstance, proxyToken: string): Promise<void> {

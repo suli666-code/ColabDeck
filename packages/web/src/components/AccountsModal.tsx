@@ -2,52 +2,29 @@ import { RefreshCw, ShieldAlert, Trash2, UserCheck, UserPlus, X } from 'lucide-r
 import React, { useState } from 'react';
 import { api } from '../api/client';
 import { useColabDeck } from '../api/ColabDeckContext';
+import { useGoogleLogin } from '../api/useGoogleLogin';
 
 export const AccountsModal: React.FC<{ open: boolean; onClose: () => void }> = ({
   open,
   onClose,
 }) => {
-  const { accounts, refreshAll, pushToast } = useColabDeck();
-  const [busy, setBusy] = useState(false);
+  const { accounts, refreshAll, pushToast, settings } = useColabDeck();
+  const [refreshing, setBusy] = useState(false);
+  const googleLogin = useGoogleLogin();
+  const busy = refreshing || googleLogin.busy;
 
   if (!open) return null;
-
-  const handleAddAccount = async () => {
-    setBusy(true);
-    try {
-      const { state, authUrl } = await api.startOAuth();
-      window.open(authUrl, '_blank', 'noopener,noreferrer');
-      pushToast('info', '已在浏览器打开 Google 登录，请在完成授权后返回');
-
-      const poll = window.setInterval(async () => {
-        try {
-          const st = await api.getOAuthStatus(state);
-          if (st.status === 'completed') {
-            window.clearInterval(poll);
-            setBusy(false);
-            await refreshAll();
-            pushToast('success', `登录成功：${st.account?.email}`);
-          } else if (st.status === 'failed') {
-            window.clearInterval(poll);
-            setBusy(false);
-            pushToast('error', st.error || 'OAuth 登录失败');
-          }
-        } catch {
-          window.clearInterval(poll);
-          setBusy(false);
-        }
-      }, 1500);
-    } catch (err) {
-      setBusy(false);
-      pushToast('error', err instanceof Error ? err.message : '启动登录失败');
-    }
-  };
 
   const handleRefreshCcu = async () => {
     setBusy(true);
     try {
-      await api.refreshAllCcu();
-      pushToast('info', '已刷新所有账号 CCU 状态');
+      const { accounts: updated } = await api.refreshAllCcu();
+      await refreshAll();
+      const failed = updated.filter((account) => account.status !== 'active' || !account.ccu);
+      pushToast(
+        failed.length ? 'error' : 'success',
+        failed.length ? `${failed.length} 个账号未能刷新 CCU，请查看账号下方提示` : '已刷新所有账号 CCU 状态',
+      );
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : '刷新失败');
     } finally {
@@ -78,7 +55,7 @@ export const AccountsModal: React.FC<{ open: boolean; onClose: () => void }> = (
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleAddAccount()}
+              onClick={() => void googleLogin.login()}
               className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-3 py-1.5 text-[13px] font-semibold text-white hover:bg-blue-700"
             >
               <UserPlus className="h-3.5 w-3.5" />
@@ -95,6 +72,17 @@ export const AccountsModal: React.FC<{ open: boolean; onClose: () => void }> = (
         </div>
 
         <div className="flex-1 space-y-3 overflow-y-auto bg-[#f8fafc] p-4 text-sm">
+          {googleLogin.authUrl && (
+            <p className="text-blue-700">等待 Google 授权。
+              <a className="ml-2 underline" href={googleLogin.authUrl} target="_blank" rel="noopener noreferrer">重新打开登录页</a>
+            </p>
+          )}
+          {settings && !settings.colabOAuthConfigured && (
+            <div className="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-[13px] text-blue-900">
+              点击“添加账号”即可在浏览器登录 Google，无需自行创建 OAuth 应用。
+              授权页面可能显示“Google Cloud SDK”，这是内置登录客户端的名称。
+            </div>
+          )}
           {accounts.map((acct) => {
             const ccu = acct.ccu;
             return (
@@ -111,7 +99,7 @@ export const AccountsModal: React.FC<{ open: boolean; onClose: () => void }> = (
                     <div className="flex items-center gap-2">
                       <span className="text-[15px] font-semibold text-slate-900">{acct.name}</span>
                       <span className="rounded bg-blue-100 px-1.5 py-0.5 font-mono text-xs font-medium text-blue-800">
-                        {ccu?.subscriptionTier ?? 'NONE'}
+                        {ccu?.subscriptionTier ?? '套餐未知'}
                       </span>
                       {acct.isActive && (
                         <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800">
@@ -150,6 +138,11 @@ export const AccountsModal: React.FC<{ open: boolean; onClose: () => void }> = (
                   </div>
                 </div>
 
+                {acct.statusMessage && (
+                  <div role="alert" className="mt-3 break-words rounded border border-amber-200 bg-amber-50 p-2 text-[13px] text-amber-900">
+                    {acct.statusMessage}{ccu ? '（下方为上次成功获取的数据）' : ''}
+                  </div>
+                )}
                 <div className="mt-3 grid grid-cols-4 gap-2 rounded border border-slate-200 bg-slate-50 p-3 text-[13px]">
                   <div>
                     <div className="text-slate-600">CCU 余额</div>
@@ -166,13 +159,13 @@ export const AccountsModal: React.FC<{ open: boolean; onClose: () => void }> = (
                   <div>
                     <div className="text-slate-600">预计续航</div>
                     <div className="font-mono font-medium text-slate-900">
-                      {ccu?.estimatedHoursRemaining ? `${ccu.estimatedHoursRemaining}h` : '待机'}
+                      {!ccu ? '--' : ccu.estimatedHoursRemaining !== null ? `${ccu.estimatedHoursRemaining}h` : ccu.consumptionRateHourly === 0 ? '待机' : '--'}
                     </div>
                   </div>
                   <div>
                     <div className="text-slate-600">可用卡型</div>
                     <div className="truncate font-mono font-medium text-slate-900">
-                      {(ccu?.eligibleAccelerators ?? ['T4', 'CPU']).join(', ')}
+                      {ccu ? ccu.eligibleAccelerators.join(', ') : '--'}
                     </div>
                   </div>
                 </div>

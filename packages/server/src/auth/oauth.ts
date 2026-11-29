@@ -2,10 +2,54 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { CodeChallengeMethod, OAuth2Client } from 'google-auth-library';
 import type { StoredOAuthTokens } from '../db/sqlite.js';
+import { GoogleHttpClient } from '../services/google-http.js';
+import { sendOAuthResultPage } from './oauth-page.js';
+
+function createOAuthClient(
+  clientId: string,
+  clientSecret: string,
+  httpClient: GoogleHttpClient,
+  redirectUri?: string,
+  signal?: AbortSignal,
+): OAuth2Client {
+  const client = new OAuth2Client(clientId, clientSecret, redirectUri);
+  client.transporter = {
+    async request<T>(options: Parameters<OAuth2Client['transporter']['request']>[0]) {
+      const body = String(options.data ?? '');
+      const result = await httpClient.request(String(options.url), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+        signal,
+      }, new URLSearchParams(body).get('grant_type') === 'refresh_token');
+      const data = JSON.parse(result.body) as T & { error?: string };
+      if (!result.ok) {
+        const oauthError = typeof data.error === 'string' ? data.error : `HTTP ${result.status}`;
+        throw Object.assign(new Error(`Google OAuth: ${oauthError}`), {
+          response: { status: result.status, data: { error: oauthError } },
+        });
+      }
+      return {
+        data,
+        status: result.status,
+        statusText: result.statusText,
+        headers: Object.fromEntries(result.headers),
+        config: options,
+        request: { responseURL: String(options.url) },
+      };
+    },
+  };
+  return client;
+}
+
+export const COLAB_RUNTIME_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 
 export const COLAB_BASE_SCOPES = [
   'profile',
   'email',
+  // The public Runtime API (colaboratory.googleapis.com) requires the
+  // Cloud Platform scope. This matches the official Colab CLI OAuth flow.
+  COLAB_RUNTIME_SCOPE,
   'https://www.googleapis.com/auth/colaboratory',
 ];
 
@@ -49,8 +93,8 @@ export async function refreshGoogleToken(params: {
   clientId: string;
   clientSecret: string;
   refreshToken: string;
-}): Promise<StoredOAuthTokens> {
-  const client = new OAuth2Client(params.clientId, params.clientSecret);
+}, httpClient = new GoogleHttpClient()): Promise<StoredOAuthTokens> {
+  const client = createOAuthClient(params.clientId, params.clientSecret, httpClient);
   client.setCredentials({ refresh_token: params.refreshToken });
   const response = await client.refreshAccessToken();
   const creds = response.credentials;
@@ -66,14 +110,19 @@ export async function refreshGoogleToken(params: {
   };
 }
 
-export async function fetchGoogleUserProfile(accessToken: string): Promise<OAuthUserProfile> {
-  const res = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+export async function fetchGoogleUserProfile(
+  accessToken: string,
+  httpClient = new GoogleHttpClient(),
+  signal?: AbortSignal,
+): Promise<OAuthUserProfile> {
+  const res = await httpClient.request('https://www.googleapis.com/oauth2/v2/userinfo', {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch Google userinfo: HTTP ${res.status}`);
   }
-  const json = (await res.json()) as {
+  const json = JSON.parse(res.body) as {
     id?: string;
     email?: string;
     name?: string;
@@ -95,10 +144,14 @@ export async function startLoopbackOAuthFlow(params: {
   clientSecret: string;
   scopes: string[];
   timeoutMs?: number;
+  httpClient?: GoogleHttpClient;
+  workbenchUrl?: string;
 }): Promise<OAuthFlowHandle> {
   const state = crypto.randomBytes(16).toString('hex');
   const { codeVerifier, codeChallenge } = createPkcePair();
   const timeoutMs = params.timeoutMs ?? 5 * 60_000;
+  const httpClient = params.httpClient ?? new GoogleHttpClient();
+  const controller = new AbortController();
 
   let resolveFlow!: (value: {
     profile: OAuthUserProfile;
@@ -129,7 +182,7 @@ export async function startLoopbackOAuthFlow(params: {
   }
 
   const redirectUri = `http://127.0.0.1:${addr.port}/callback`;
-  const client = new OAuth2Client(params.clientId, params.clientSecret, redirectUri);
+  const client = createOAuthClient(params.clientId, params.clientSecret, httpClient, redirectUri, controller.signal);
 
   const authUrl = client.generateAuthUrl({
     access_type: 'offline',
@@ -141,9 +194,11 @@ export async function startLoopbackOAuthFlow(params: {
   });
 
   let closed = false;
+  let processing = false;
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    controller.abort();
     clearTimeout(timer);
     server.close();
   };
@@ -168,42 +223,40 @@ export async function startLoopbackOAuthFlow(params: {
 
       if (returnedState !== state) {
         res.statusCode = 400;
-        res.end('Invalid OAuth state');
+        sendOAuthResultPage(res, { status: 'invalid', workbenchUrl: params.workbenchUrl });
+        return;
+      }
+
+      if (closed || processing) {
+        res.statusCode = 409;
+        sendOAuthResultPage(res, { status: 'processing', workbenchUrl: params.workbenchUrl });
         return;
       }
 
       if (errorParam || !code) {
         res.statusCode = 400;
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end(
-          `<html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:40px">
-          <h2>ColabDeck Authorization Cancelled</h2>
-          <p>Error: ${errorParam || 'Missing authorization code'}</p>
-          <p>You may close this browser tab.</p></body></html>`,
-        );
+        sendOAuthResultPage(res, {
+          status: errorParam === 'access_denied' ? 'cancelled' : 'error',
+          workbenchUrl: params.workbenchUrl,
+        });
         cleanup();
         rejectFlow(new Error(`Google OAuth rejected: ${errorParam || 'missing code'}`));
         return;
       }
 
+      processing = true;
       const tokenRes = await client.getToken({ code, codeVerifier });
       const creds = tokenRes.tokens;
       if (!creds.access_token) {
         throw new Error('Token exchange succeeded without access_token');
       }
 
-      const profile = await fetchGoogleUserProfile(creds.access_token);
+      const profile = await fetchGoogleUserProfile(creds.access_token, httpClient, controller.signal);
+      if (closed) throw new Error('OAuth login expired or was cancelled');
       const grantedScopes = creds.scope ? creds.scope.split(' ') : params.scopes;
 
       res.statusCode = 200;
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end(
-        `<html><body style="font-family:sans-serif;background:#090d16;color:#f8fafc;padding:40px;text-align:center">
-        <h2 style="color:#34d399">ColabDeck Connected Successfully</h2>
-        <p>Signed in as <strong>${profile.email}</strong>.</p>
-        <p style="color:#94a3b8">You can close this tab and return to ColabDeck.</p>
-        <script>setTimeout(() => window.close(), 1500);</script></body></html>`,
-      );
+      sendOAuthResultPage(res, { status: 'success', email: profile.email, workbenchUrl: params.workbenchUrl });
 
       cleanup();
       resolveFlow({
@@ -219,7 +272,7 @@ export async function startLoopbackOAuthFlow(params: {
       });
     } catch (err) {
       res.statusCode = 500;
-      res.end('Authentication error. Check ColabDeck logs.');
+      sendOAuthResultPage(res, { status: 'error', workbenchUrl: params.workbenchUrl });
       cleanup();
       rejectFlow(err instanceof Error ? err : new Error(String(err)));
     }

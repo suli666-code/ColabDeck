@@ -60,9 +60,15 @@ Available environment variables:
 | --- | --- | --- |
 | `COLAB_DECK_PORT` | `3845` | Backend HTTP/WebSocket port |
 | `COLAB_DECK_DATA_DIR` | Local app data dir | Directory for `colab-deck.db` and `master.key` |
-| `COLAB_OAUTH_CLIENT_ID` | Empty | Google OAuth 2.0 Client ID (required for Live mode; can also be saved encrypted via Settings API) |
-| `COLAB_OAUTH_CLIENT_SECRET` | Empty | Google OAuth 2.0 Client Secret (required for Live mode) |
+| `COLAB_OAUTH_CLIENT_ID` | Empty | Optional custom Google OAuth Desktop Client ID; leave both fields blank to use the bundled client, or save a custom pair encrypted via the Settings API |
+| `COLAB_OAUTH_CLIENT_SECRET` | Empty | Optional custom Google OAuth Client Secret; must be configured together with the Client ID |
 | `COLAB_MOCK` | `0` | Set to `1` to enable offline Mock mode without Google credentials |
+
+**Add a real Google account**: start with `COLAB_MOCK=0`, click the Google sign-in button or **Add Account**, authorize in your system browser, and return to ColabDeck. Creating a Google Cloud project or entering Client ID/Secret is no longer required. Google's consent screen may identify the app as **Google Cloud SDK**: the bundled public desktop client is also distributed by the [official Google Colab CLI](https://github.com/googlecolab/google-colab-cli/blob/7370b25f953a3f9a29f925a85607359f2f05d749/src/colab_cli/oauth_config.json). ColabDeck keeps its local loopback callback, PKCE, and state validation, requesting only profile, email, and Colab scopes.
+
+The desktop app uses the system proxy for sign-in, token refresh, and CCU requests. Balances come from Colab's session API; subscription tiers are shown as unknown when absent. Transient network failures receive a bounded retry while retaining the last balance, and login completion does not wait for a balance refresh. If the browser fails at `accounts.youtube.com`, check that your proxy route can reach this Google sign-in redirect host, then reopen the sign-in page using the link in ColabDeck.
+
+To use your own OAuth app, configure both variables with a **Desktop app** client; an incomplete pair produces a configuration error. Each newly signed-in account stores its client alongside its encrypted tokens, so later global configuration changes do not break token refresh. Accounts created before this update use the current custom configuration on their first refresh: keep that configuration until they have refreshed, or sign in again. Google controls the availability of the bundled client; use a custom client if sign-in is restricted.
 
 ### 3. Run in Development or Production Mode
 

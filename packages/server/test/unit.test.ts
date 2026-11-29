@@ -639,18 +639,17 @@ describe('Live production defaults & Colab v1/v2 wire protocol', () => {
         const rawBody = Buffer.concat(chunks).toString('utf8');
         res.setHeader('Content-Type', 'application/json');
 
-        if (req.url?.startsWith('/v1/user-info')) {
+        if (req.url?.startsWith('/tun/m/ccu-info')) {
           seenV1Path = req.url;
-          expect(req.headers['x-colab-client-agent']).toBe('vscode');
-          expect(req.headers['x-colab-vs-code-extension-version']).toBe('0.9.7');
+          expect(req.headers['x-colab-client-agent']).toBe('colab-cli');
           res.end(
             `)]}'\n` +
               JSON.stringify({
                 subscriptionTier: 'SUBSCRIPTION_TIER_PRO',
-                paidComputeUnitsBalance: 199.5,
+                currentBalance: 199.5,
                 consumptionRateHourly: 2.3,
                 assignmentsCount: 1,
-                eligibleAccelerators: ['T4', 'L4', 'A100'],
+                eligibleGpus: ['T4', 'L4', 'A100'],
                 freeCcuQuotaInfo: { remainingTokens: '25', nextRefillTimestampSec: 1700000000 },
               }),
           );
@@ -679,6 +678,12 @@ describe('Live production defaults & Colab v1/v2 wire protocol', () => {
                 ],
               }),
           );
+          return;
+        }
+
+        if (req.url === '/v1beta/subscription') {
+          expect(req.headers.authorization).toBe('Bearer tok-1');
+          res.end(`)]}'\n${JSON.stringify({ name: 'subscription', tier: 'SUBSCRIPTION_TIER_PRO_PLUS' })}`);
           return;
         }
 
@@ -717,12 +722,12 @@ describe('Live production defaults & Colab v1/v2 wire protocol', () => {
     const baseUrl = `http://127.0.0.1:${port}`;
 
     try {
-      const v1 = new ColabV1Client(baseUrl);
+      const v1 = new ColabV1Client(baseUrl, baseUrl);
       const ccu = await v1.getUserInfo('tok-1');
-      expect(seenV1Path).toBe('/v1/user-info?get_ccu_consumption_info=true');
+      expect(seenV1Path).toBe('/tun/m/ccu-info?authuser=0');
       expect(ccu.subscriptionTier).toBe('PRO');
       expect(ccu.freeCcuQuotaInfo?.remainingTokens).toBe(25);
-      expect(ccu.eligibleAccelerators).toEqual(['T4', 'L4', 'A100']);
+      expect(ccu.eligibleAccelerators).toEqual(['T4', 'L4', 'A100', 'CPU']);
 
       await v1.enableCredentialPropagation({
         accessToken: 'tok-1',
@@ -737,6 +742,7 @@ describe('Live production defaults & Colab v1/v2 wire protocol', () => {
       });
 
       const v2 = new ColabV2Client(baseUrl);
+      await expect(v2.getSubscription('tok-1')).resolves.toBe('PRO_PLUS');
       const specs = await v2.listRuntimeSpecs('tok-1');
       expect(specs).toHaveLength(1);
       expect(specs[0].accelerator).toBe('L4');
@@ -829,6 +835,71 @@ describe('Live production defaults & Colab v1/v2 wire protocol', () => {
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
+  });
+
+  it('falls back to the OAuth tunnel assignment flow without ADC quota-project credentials', async () => {
+    const requests: Array<{ url: string; method: string; headers: Headers }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      requests.push({ url, method: init?.method ?? 'GET', headers });
+      if (url.includes('/tun/m/assign?')) {
+        if ((init?.method ?? 'GET') === 'GET') {
+          return Response.json({ acc: 'T4', nbh: 'test', token: 'xsrf-token', variant: 'GPU' });
+        }
+        return Response.json({
+          accelerator: 'T4',
+          endpoint: 'm-tunnel-t4',
+          variant: 1,
+          machineShape: 0,
+          runtimeProxyInfo: {
+            token: 'proxy-tunnel-token',
+            tokenExpiresInSeconds: 600,
+            url: 'https://m-tunnel-t4.colab.googleusercontent.com/',
+          },
+        });
+      }
+      throw new Error(`Unexpected request ${url}`);
+    });
+
+    const v2 = new ColabV2Client();
+    const runtime = await v2.assignRuntimeViaTunnel('oauth-token', {
+      variant: 'GPU',
+      accelerator: 'T4',
+      shape: 'SHAPE_STANDARD',
+    });
+
+    expect(runtime.id).toBe('m-tunnel-t4');
+    expect(runtime.accelerator).toBe('T4');
+    expect(runtime.proxyToken).toBe('proxy-tunnel-token');
+    expect(requests).toHaveLength(2);
+    expect(requests[0].headers.get('authorization')).toBe('Bearer oauth-token');
+    expect(requests[0].headers.get('x-colab-client-agent')).toBe('colab-cli');
+    expect(requests[1].headers.get('x-goog-colab-token')).toBe('xsrf-token');
+  });
+
+  it('falls back to the official Colab MCP subscription facade when REST is quota-rejected', async () => {
+    const calls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('/v1beta/subscription')) {
+        return new Response('{"error":{"message":"quota project required"}}', { status: 403 });
+      }
+      if (url.endsWith('/mcp')) {
+        return new Response('data: {"result":{"structuredContent":{"tier":"SUBSCRIPTION_TIER_PRO"}}}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      throw new Error(`Unexpected request ${url}`);
+    });
+
+    await expect(new ColabV2Client().getSubscription('oauth-token')).resolves.toBe('PRO');
+    expect(calls).toEqual([
+      'https://colaboratory.googleapis.com/v1beta/subscription',
+      'https://colaboratory.googleapis.com/mcp',
+    ]);
   });
 });
 
