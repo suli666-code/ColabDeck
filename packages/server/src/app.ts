@@ -7,7 +7,9 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebsocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
+import { DriveCredentialManager } from './auth/drive-credentials.js';
 import { AccountManager } from './auth/manager.js';
+import type { ColabBackendAdapter } from './colab/adapter.js';
 import { LiveColabAdapter } from './colab/adapter.js';
 import { ColabApiError } from './colab/errors.js';
 import { HelperKernelManager } from './colab/helper-kernel.js';
@@ -88,6 +90,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
       eventBus.emit({ type: 'accounts.updated', accounts: accounts.listAccounts() });
     },
   });
+  const driveCredentials = new DriveCredentialManager(db, eventBus);
 
   const helperKernels = new HelperKernelManager();
   const v1Client = new ColabV1Client();
@@ -101,10 +104,11 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     v2: v2Client,
     proxy: proxyClient,
     kernels: helperKernels,
+    driveCredentials,
   });
 
-  const mockAdapter = new MockColabAdapter({ db, accounts });
-  const getAdapter = () => (db.getSettings().mockMode ? mockAdapter : liveAdapter);
+  const mockAdapter = new MockColabAdapter({ db, accounts, driveCredentials });
+  const getAdapter = (): ColabBackendAdapter => (db.getSettings().mockMode ? mockAdapter : liveAdapter);
 
   const ledger = new LedgerService({ db, eventBus });
 
@@ -158,6 +162,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     runtimeService,
     eventBus,
     onWorkspaceReady: (runtimeId) => terminalBridge.notifyWorkspaceReady(runtimeId),
+    onOpenExternal: options.desktopHooks?.onOpenExternal,
   });
 
   const trainingMonitor = new TrainingMonitorService({
@@ -190,6 +195,8 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
 
   runtimeService.setLifecycleHooks({
     onBeforeDisconnect: async (runtimeId) => {
+      driveSync.clearRuntime(runtimeId);
+      await getAdapter().onBeforeRuntimeDisconnect?.(runtimeId).catch(() => undefined);
       telemetryService.clearRuntime(runtimeId);
       terminalBridge.closeRuntimeTerminals(runtimeId);
     },
@@ -270,6 +277,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     db,
     eventBus,
     accounts,
+    driveCredentials,
     helperKernels,
     liveAdapter,
     mockAdapter,
@@ -311,6 +319,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     };
 
     sendJson({ type: 'accounts.updated', accounts: accounts.listAccounts() });
+    sendJson({ type: 'drive.credentials_updated', credentials: driveCredentials.listCredentials() });
     sendJson({ type: 'runtimes.updated', runtimes: runtimeService.getAllRuntimes() });
     sendJson({ type: 'ledger.updated', summary: ledger.getSummary() });
     for (const task of driveSync.listTransfers()) {
@@ -402,6 +411,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     closed = true;
     telemetryService.stop();
     ccuPoller.stop();
+    driveSync.stop();
     runtimeService.stop();
     terminalBridge.closeAll();
     await helperKernels.closeAll();

@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DriveChannel, DriveEntry, TransferTask } from '@colab-deck/shared';
+import type {
+  DriveChannel,
+  DriveEntry,
+  DriveMountMethod,
+  DriveMountTimings,
+  TransferTask,
+} from '@colab-deck/shared';
 import type { ColabBackendAdapter } from '../colab/adapter.js';
 import { assertDeletablePath, assertMutablePath, assertSafeRemotePath, assertValidEntryName } from '../colab/path-guard.js';
 import { DEFAULT_UPLOAD_CHUNK_BYTES } from '../colab/runtime-proxy.js';
@@ -24,26 +30,43 @@ export class DriveSyncService {
   private readonly runtimeService: RuntimeService;
   private readonly eventBus: EventBus;
   private readonly onWorkspaceReady?: (runtimeId: string) => void;
+  private readonly onOpenExternal?: (url: string) => void;
   private readonly transfers = new Map<
     string,
     { task: TransferTask; abortController: AbortController }
   >();
   private readonly inFlightMounts = new Map<
     string,
-    Promise<{ status: 'mounted' | 'auth_required'; consentUrl?: string }>
+    Promise<{
+      status: 'mounted' | 'auth_required';
+      method?: DriveMountMethod;
+      durationMs?: number;
+      timings?: DriveMountTimings;
+      consentUrl?: string;
+      fallbackFromRclone?: boolean;
+      fallbackReason?: string;
+    }>
   >();
-  private readonly pendingConsentUrls = new Map<string, string>();
+  private readonly pendingConsentMeta = new Map<
+    string,
+    { consentUrl: string; fallbackFromRclone?: boolean; fallbackReason?: string }
+  >();
+  private readonly authPollTimers = new Map<string, NodeJS.Timeout>();
+  private readonly continueInFlight = new Map<string, Promise<void>>();
+  private readonly autoOpenedConsentUrls = new Set<string>();
 
   constructor(deps: {
     getAdapter: () => ColabBackendAdapter;
     runtimeService: RuntimeService;
     eventBus: EventBus;
     onWorkspaceReady?: (runtimeId: string) => void;
+    onOpenExternal?: (url: string) => void;
   }) {
     this.getAdapter = deps.getAdapter;
     this.runtimeService = deps.runtimeService;
     this.eventBus = deps.eventBus;
     this.onWorkspaceReady = deps.onWorkspaceReady;
+    this.onOpenExternal = deps.onOpenExternal;
   }
 
   private emitTransfer(task: TransferTask): void {
@@ -84,20 +107,106 @@ export class DriveSyncService {
     return true;
   }
 
-  async mountDrive(runtimeId: string): Promise<{ status: 'mounted' | 'auth_required'; consentUrl?: string }> {
-    const rt = this.runtimeService.getRuntime(runtimeId);
-    if (rt?.driveMounted) {
-      return { status: 'mounted' };
+  private stopAuthPolling(runtimeId: string): void {
+    const timer = this.authPollTimers.get(runtimeId);
+    if (timer) {
+      clearInterval(timer);
+      this.authPollTimers.delete(runtimeId);
+    }
+  }
+
+  private startAuthPolling(runtimeId: string): void {
+    this.stopAuthPolling(runtimeId);
+    const adapter = this.getAdapter();
+    if (typeof adapter.probeDriveAuthReady !== 'function') {
+      return;
     }
 
-    const cachedConsent = this.pendingConsentUrls.get(runtimeId);
+    const startedMs = Date.now();
+    let probing = false;
+    const timer = setInterval(() => {
+      if (!this.pendingConsentMeta.has(runtimeId) || Date.now() - startedMs > 180_000) {
+        this.stopAuthPolling(runtimeId);
+        return;
+      }
+      if (probing || this.continueInFlight.has(runtimeId)) {
+        return;
+      }
+      probing = true;
+      void (async () => {
+        try {
+          const ready = await this.getAdapter().probeDriveAuthReady?.(runtimeId);
+          if (ready && this.pendingConsentMeta.has(runtimeId)) {
+            this.stopAuthPolling(runtimeId);
+            await this.continueDriveAuth(runtimeId).catch(() => undefined);
+          }
+        } catch {
+          // Ignore transient polling error
+        } finally {
+          probing = false;
+        }
+      })();
+    }, 2500);
+    timer.unref?.();
+    this.authPollTimers.set(runtimeId, timer);
+  }
+
+  clearRuntime(runtimeId: string): void {
+    this.stopAuthPolling(runtimeId);
+    this.pendingConsentMeta.delete(runtimeId);
+    for (const key of Array.from(this.autoOpenedConsentUrls)) {
+      if (key.startsWith(`${runtimeId}:`)) {
+        this.autoOpenedConsentUrls.delete(key);
+      }
+    }
+  }
+
+  stop(): void {
+    for (const timer of this.authPollTimers.values()) {
+      clearInterval(timer);
+    }
+    this.authPollTimers.clear();
+    this.pendingConsentMeta.clear();
+    this.autoOpenedConsentUrls.clear();
+  }
+
+  isMounting(runtimeId: string): boolean {
+    return this.inFlightMounts.has(runtimeId);
+  }
+
+  async mountDrive(runtimeId: string): Promise<{
+    status: 'mounted' | 'auth_required';
+    method?: DriveMountMethod;
+    durationMs?: number;
+    timings?: DriveMountTimings;
+    consentUrl?: string;
+    fallbackFromRclone?: boolean;
+    fallbackReason?: string;
+  }> {
+    const rt = this.runtimeService.getRuntime(runtimeId);
+    if (rt?.driveMounted) {
+      return { status: 'mounted', method: rt.driveMountMethod ?? 'existing' };
+    }
+
+    const cachedConsent = this.pendingConsentMeta.get(runtimeId);
     if (cachedConsent) {
       this.eventBus.emit({
         type: 'drive.auth_required',
         runtimeId,
-        consentUrl: cachedConsent,
+        consentUrl: cachedConsent.consentUrl,
+        ...(cachedConsent.fallbackFromRclone
+          ? {
+              fallbackFromRclone: true,
+              fallbackReason: cachedConsent.fallbackReason,
+            }
+          : {}),
       });
-      return { status: 'auth_required', consentUrl: cachedConsent };
+      return {
+        status: 'auth_required',
+        consentUrl: cachedConsent.consentUrl,
+        fallbackFromRclone: cachedConsent.fallbackFromRclone,
+        fallbackReason: cachedConsent.fallbackReason,
+      };
     }
 
     const existing = this.inFlightMounts.get(runtimeId);
@@ -113,30 +222,59 @@ export class DriveSyncService {
     });
 
     const flight = (async () => {
-      let consentUrl: string | undefined;
+      let authMeta:
+        | { consentUrl: string; fallbackFromRclone?: boolean; fallbackReason?: string }
+        | undefined;
+      let mountedMethod: DriveMountMethod | undefined;
+      let mountedDurationMs: number | undefined;
+      let mountedTimings: DriveMountTimings | undefined;
       const result = await this.getAdapter().mountDrive(runtimeId, {
-        onAuthRequired: (url) => {
-          consentUrl = url;
-          this.pendingConsentUrls.set(runtimeId, url);
+        onAuthRequired: (url, meta) => {
+          authMeta = {
+            consentUrl: url,
+            fallbackFromRclone: meta?.fallbackFromRclone,
+            fallbackReason: meta?.fallbackReason,
+          };
+          this.pendingConsentMeta.set(runtimeId, authMeta);
           this.eventBus.emit({
             type: 'drive.auth_required',
             runtimeId,
             consentUrl: url,
+            ...(meta?.fallbackFromRclone
+              ? { fallbackFromRclone: true, fallbackReason: meta.fallbackReason }
+              : {}),
           });
+          const openKey = `${runtimeId}:${url}`;
+          if (url && this.onOpenExternal && !this.autoOpenedConsentUrls.has(openKey)) {
+            this.autoOpenedConsentUrls.add(openKey);
+            this.onOpenExternal(url);
+          }
+          this.startAuthPolling(runtimeId);
         },
-        onMounted: () => {
-          this.pendingConsentUrls.delete(runtimeId);
-          this.runtimeService.setDriveMounted(runtimeId, true, true);
+        onMounted: (method, durationMs, timings) => {
+          mountedMethod = method;
+          mountedDurationMs = durationMs;
+          mountedTimings = timings;
+          this.stopAuthPolling(runtimeId);
+          this.pendingConsentMeta.delete(runtimeId);
+          this.runtimeService.setDriveMounted(runtimeId, true, true, method);
           this.eventBus.emit({
             type: 'drive.mount_status',
             runtimeId,
             mounted: true,
             status: 'mounted',
+            method,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(timings ? { timings } : {}),
+            ...(authMeta?.fallbackFromRclone
+              ? { fallbackFromRclone: true, fallbackReason: authMeta.fallbackReason }
+              : {}),
           });
           this.onWorkspaceReady?.(runtimeId);
         },
         onCancelled: () => {
-          this.pendingConsentUrls.delete(runtimeId);
+          this.stopAuthPolling(runtimeId);
+          this.pendingConsentMeta.delete(runtimeId);
           this.eventBus.emit({
             type: 'drive.mount_status',
             runtimeId,
@@ -145,7 +283,8 @@ export class DriveSyncService {
           });
         },
         onError: (msg) => {
-          this.pendingConsentUrls.delete(runtimeId);
+          this.stopAuthPolling(runtimeId);
+          this.pendingConsentMeta.delete(runtimeId);
           this.eventBus.emit({
             type: 'drive.mount_status',
             runtimeId,
@@ -156,7 +295,13 @@ export class DriveSyncService {
         },
       });
 
-      return { status: result, consentUrl };
+      return {
+        status: result,
+        ...(mountedMethod ? { method: mountedMethod } : {}),
+        ...(mountedDurationMs !== undefined ? { durationMs: mountedDurationMs } : {}),
+        ...(mountedTimings ? { timings: mountedTimings } : {}),
+        ...(authMeta ?? {}),
+      };
     })().finally(() => {
       if (this.inFlightMounts.get(runtimeId) === flight) {
         this.inFlightMounts.delete(runtimeId);
@@ -167,16 +312,64 @@ export class DriveSyncService {
     return flight;
   }
 
+  async waitForAutoMount(
+    runtimeId: string,
+    timeoutMs = 45_000,
+  ): Promise<{ status: 'mounted' | 'auth_required' | 'timeout'; method?: DriveMountMethod }> {
+    const rt = this.runtimeService.getRuntime(runtimeId);
+    if (rt?.driveMounted) {
+      return { status: 'mounted', method: rt.driveMountMethod ?? 'existing' };
+    }
+    const flight = this.inFlightMounts.get(runtimeId) ?? this.mountDrive(runtimeId);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        flight.then((res) => ({ status: res.status, method: res.method })),
+        new Promise<{ status: 'timeout' }>((resolve) => {
+          timer = setTimeout(() => resolve({ status: 'timeout' }), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      return { status: 'timeout' };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async autoMountWorkspace(runtimeId: string): Promise<void> {
     await this.mountDrive(runtimeId).catch(() => undefined);
   }
 
   async continueDriveAuth(runtimeId: string): Promise<void> {
-    await this.getAdapter().continueDriveAuth(runtimeId);
+    const existing = this.continueInFlight.get(runtimeId);
+    if (existing) {
+      return existing;
+    }
+
+    const flight = (async () => {
+      this.stopAuthPolling(runtimeId);
+      try {
+        await this.getAdapter().continueDriveAuth(runtimeId);
+      } catch (err) {
+        if (this.pendingConsentMeta.has(runtimeId)) {
+          this.startAuthPolling(runtimeId);
+        }
+        throw err;
+      }
+    })().finally(() => {
+      if (this.continueInFlight.get(runtimeId) === flight) {
+        this.continueInFlight.delete(runtimeId);
+      }
+    });
+
+    this.continueInFlight.set(runtimeId, flight);
+    return flight;
   }
 
   async cancelDriveAuth(runtimeId: string): Promise<void> {
-    this.pendingConsentUrls.delete(runtimeId);
+    this.stopAuthPolling(runtimeId);
+    this.pendingConsentMeta.delete(runtimeId);
     await this.getAdapter().cancelDriveAuth(runtimeId);
   }
 

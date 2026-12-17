@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   AcceleratorModel,
   ConnectRuntimeSchema,
+  DriveMountMethod,
   PreemptedRuntimeNotice,
   RuntimeInstance,
   RuntimeQueueState,
@@ -300,17 +301,15 @@ export class RuntimeService {
       }
     }
 
-    if (changed) {
-      this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
-    }
     if (this.backgroundEnabled) {
       for (const ext of newlyDiscoveredExternal) {
-        void (async () => {
-          const token = this.externalProxyTokens.get(ext.id) || '';
-          await adapter.onRuntimeConnected?.(ext, token).catch(() => undefined);
-          this.onRuntimeReadyHook?.(ext);
-        })();
+        const token = this.externalProxyTokens.get(ext.id) || '';
+        this.onRuntimeReadyHook?.(ext);
+        void adapter.onRuntimeConnected?.(ext, token).catch(() => undefined);
       }
+    }
+    if (changed) {
+      this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
     }
     return this.getAllRuntimes();
   }
@@ -416,15 +415,15 @@ export class RuntimeService {
               runtime: instance,
               startCcu: account.ccu?.paidComputeUnitsBalance ?? 0,
             });
-            this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
-
             if (this.backgroundEnabled) {
+              // Start Drive auto-mount synchronously BEFORE emitting runtimes.updated so it
+              // acquires the helper kernel priority lock ahead of UI telemetry/terminal probes.
+              this.onRuntimeReadyHook?.(instance);
               void this.ccuPoller.refreshAccountNow(account.id).catch(() => undefined);
-              void (async () => {
-                await adapter.onRuntimeConnected?.(instance, record.proxyToken).catch(() => undefined);
-                this.onRuntimeReadyHook?.(instance);
-              })();
+              void adapter.onRuntimeConnected?.(instance, record.proxyToken).catch(() => undefined);
+              this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
             } else {
+              this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
               await adapter.onRuntimeConnected?.(instance, record.proxyToken);
               await this.ccuPoller.refreshAccountNow(account.id).catch(() => undefined);
             }
@@ -600,11 +599,21 @@ export class RuntimeService {
     this.eventBus.emit({ type: 'runtime.preempted', notice });
   }
 
-  setDriveMounted(runtimeId: string, mounted: boolean, workspaceReady = mounted): void {
+  setDriveMounted(
+    runtimeId: string,
+    mounted: boolean,
+    workspaceReady = mounted,
+    method?: DriveMountMethod,
+  ): void {
     const rt = this.managedRuntimes.get(runtimeId) ?? this.externalRuntimes.get(runtimeId);
     if (!rt) return;
     rt.driveMounted = mounted;
     rt.workspaceReady = workspaceReady;
+    if (mounted && method) {
+      rt.driveMountMethod = method;
+    } else if (!mounted) {
+      rt.driveMountMethod = undefined;
+    }
     if (this.managedRuntimes.has(runtimeId)) {
       this.db.updateRuntimeDriveMounted(runtimeId, mounted);
     }

@@ -229,17 +229,26 @@ server.registerTool(
   },
   async () => {
     try {
-      const [accounts, runtimes, ledger, transfers, settings] = await Promise.all([
+      const [accounts, runtimes, ledger, transfers, settings, driveCreds] = await Promise.all([
         apiFetch<{ accounts: unknown[] }>('get_workbench_status', '/api/accounts'),
         apiFetch<{ runtimes: unknown[] }>('get_workbench_status', '/api/runtimes'),
         apiFetch<{ summary: unknown }>('get_workbench_status', '/api/ledger/summary'),
         apiFetch<{ transfers: unknown[] }>('get_workbench_status', '/api/drive/transfers'),
         apiFetch<{ settings: unknown }>('get_workbench_status', '/api/settings'),
+        apiFetch<{
+          driveOAuthConfigured?: boolean;
+          credentials?: unknown[];
+        }>('get_workbench_status', '/api/drive/credentials').catch(() => ({
+          driveOAuthConfigured: false,
+          credentials: [],
+        })),
       ]);
       return textResult({
         settings: settings.settings,
         accounts: accounts.accounts,
         runtimes: runtimes.runtimes,
+        driveOAuthConfigured: driveCreds.driveOAuthConfigured ?? false,
+        driveCredentials: driveCreds.credentials ?? [],
         ledgerSummary: ledger.summary,
         transfers: transfers.transfers,
       });
@@ -384,6 +393,10 @@ server.registerTool(
       retryOnUnavailable: z.boolean().optional().describe('缺卡时是否自动排队重试'),
       retryIntervalSec: z.number().int().min(3).max(300).optional(),
       maxRetryAttempts: z.number().int().min(1).max(60).optional(),
+      waitForDriveMount: z
+        .boolean()
+        .optional()
+        .describe('若已配置 Drive 自动挂载凭据，是否等待挂载与 /content/workspace 就绪后返回（默认 true，最长 45 秒）'),
     },
   },
   async (args) => {
@@ -395,7 +408,9 @@ server.registerTool(
           : args.accelerator === 'V5E1' || args.accelerator === 'V28'
             ? 'TPU'
             : 'GPU');
-      const res = await apiFetch<{ runtime: unknown }>(
+      const res = await apiFetch<{
+        runtime: { driveMounted?: boolean; driveMountMethod?: string };
+      }>(
         'connect_runtime',
         '/api/runtimes/connect',
         {
@@ -410,10 +425,14 @@ server.registerTool(
             retryOnUnavailable: args.retryOnUnavailable ?? false,
             retryIntervalSec: args.retryIntervalSec ?? 10,
             maxRetryAttempts: args.maxRetryAttempts ?? 6,
+            waitForDriveMount: args.waitForDriveMount ?? true,
           }),
         },
       );
-      return textResult(res, '已成功连接 Colab 算力实例');
+      const prefix = res.runtime?.driveMounted
+        ? `已成功连接 Colab 算力实例，并完成 Google Drive 自动挂载 (${res.runtime.driveMountMethod || 'rclone'})，/content/workspace 已就绪`
+        : '已成功连接 Colab 算力实例';
+      return textResult(res, prefix);
     } catch (err) {
       return errorResult(err);
     }
@@ -669,7 +688,7 @@ server.registerTool(
   'mount_drive',
   {
     description:
-      '为指定实例挂载 Google Drive（/content/drive）并打通持久化工作区（/content/workspace）。若官方要求一次 OAuth 授权同意，会自动用系统浏览器打开 consentUrl。',
+      '为指定实例挂载 Google Drive（/content/drive）并打通持久化工作区（/content/workspace）。若账号已配置自动挂载凭据（rclone），将自动静默挂载无需人工授权；仅在未配置或降级官方流程时返回 consentUrl 并自动用系统浏览器打开。',
     inputSchema: {
       runtimeId: z.string().optional().describe('实例 ID；若仅有一个实例可省略'),
     },
@@ -677,7 +696,13 @@ server.registerTool(
   async (args) => {
     try {
       const runtimeId = await resolveRuntimeId('mount_drive', args.runtimeId);
-      const res = await apiFetch<{ status: 'mounted' | 'auth_required'; consentUrl?: string }>(
+      const res = await apiFetch<{
+        status: 'mounted' | 'auth_required';
+        method?: string;
+        consentUrl?: string;
+        fallbackFromRclone?: boolean;
+        fallbackReason?: string;
+      }>(
         'mount_drive',
         `/api/runtimes/${encodeURIComponent(runtimeId)}/drive/mount`,
         { method: 'POST', body: '{}' },
@@ -688,12 +713,20 @@ server.registerTool(
           '/api/desktop/open-external',
           { method: 'POST', body: JSON.stringify({ url: res.consentUrl }) },
         ).catch(() => undefined);
+        const fallbackNote = res.fallbackFromRclone
+          ? `自动挂载已降级为官方授权（原因：${res.fallbackReason || 'rclone 不可用'}）。`
+          : '';
         return textResult(
           { ...res, runtimeId },
-          '需要在浏览器中完成 Google Drive 挂载授权（已尝试自动打开默认浏览器）。请提示用户在页面点击“允许”后，调用 continue_drive_auth 完成挂载。',
+          `${fallbackNote}需要在浏览器中完成 Google Drive 挂载授权（已尝试自动打开默认浏览器）。请提示用户在页面点击“允许”，桌面端会自动检测完成（也可调用 continue_drive_auth 立即确认）。`,
         );
       }
-      return textResult({ ...res, runtimeId });
+      return textResult(
+        { ...res, runtimeId },
+        res.method === 'rclone'
+          ? 'Google Drive 已通过 rclone 自动挂载，/content/workspace 已就绪'
+          : undefined,
+      );
     } catch (err) {
       return errorResult(err);
     }

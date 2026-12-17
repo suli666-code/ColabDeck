@@ -7,6 +7,7 @@ import {
   type CudaProcessInfo,
   type DriveChannel,
   type DriveEntry,
+  type DriveMountMethod,
   type GpuDeviceMetrics,
   REFERENCE_CCU_RATES,
   type RuntimeInstance,
@@ -16,6 +17,7 @@ import {
   type RuntimeVariant,
   type TelemetrySnapshot,
 } from '@colab-deck/shared';
+import type { DriveCredentialManager } from '../auth/drive-credentials.js';
 import type { AccountManager } from '../auth/manager.js';
 import type { ColabDeckDb } from '../db/sqlite.js';
 import { buildTarGzBuffer, extractTarGzBuffer } from '../services/tar-archive.js';
@@ -123,14 +125,20 @@ export class MockColabAdapter implements ColabBackendAdapter {
 
   private readonly db: ColabDeckDb;
   private readonly accounts: AccountManager;
+  private readonly driveCredentials?: DriveCredentialManager;
   private readonly runtimes = new Map<string, MockRuntimeState>();
   private readonly driveStores = new Map<string, Map<string, MockVfsEntry>>();
   private readonly consentedAccountIds = new Set<string>();
   private readonly unavailableAccelerators = new Set<AcceleratorModel>();
 
-  constructor(deps: { db: ColabDeckDb; accounts: AccountManager }) {
+  constructor(deps: {
+    db: ColabDeckDb;
+    accounts: AccountManager;
+    driveCredentials?: DriveCredentialManager;
+  }) {
     this.db = deps.db;
     this.accounts = deps.accounts;
+    this.driveCredentials = deps.driveCredentials;
     this.rehydrateManagedRuntimesFromDb();
   }
 
@@ -627,23 +635,55 @@ export class MockColabAdapter implements ColabBackendAdapter {
       throw new ColabApiError('RUNTIME_NOT_FOUND', `Runtime ${runtimeId} not found`, 404);
     }
 
+    let fallbackFromRclone = false;
+    let fallbackReason: string | undefined;
+
+    if (!state.driveMounted && this.driveCredentials) {
+      try {
+        const resolved = await this.driveCredentials.resolveForMount(state.accountId);
+        if (resolved) {
+          state.driveConsentGranted = true;
+          state.driveMounted = true;
+          this.migrateWorkspaceToDrive(state);
+          this.db.updateRuntimeDriveMounted(runtimeId, true);
+          callbacks.onMounted('rclone');
+          return 'mounted';
+        }
+      } catch (err) {
+        fallbackFromRclone = true;
+        fallbackReason = err instanceof Error ? err.message : String(err);
+      }
+    }
+
     if (
       state.driveMounted ||
       state.driveConsentGranted ||
       this.consentedAccountIds.has(state.accountId)
     ) {
+      const method: DriveMountMethod = state.driveMounted ? 'existing' : 'dfs_ephemeral';
       state.driveConsentGranted = true;
       state.driveMounted = true;
       this.migrateWorkspaceToDrive(state);
       this.db.updateRuntimeDriveMounted(runtimeId, true);
-      callbacks.onMounted();
+      callbacks.onMounted(method);
       return 'mounted';
     }
 
     state.pendingAuthCallbacks = callbacks;
     const consentUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=colab-dfs-ephemeral&scope=drive&state=${encodeURIComponent(runtimeId)}`;
-    callbacks.onAuthRequired(consentUrl);
+    callbacks.onAuthRequired(
+      consentUrl,
+      fallbackFromRclone ? { fallbackFromRclone, fallbackReason } : undefined,
+    );
     return 'auth_required';
+  }
+
+  async onBeforeRuntimeDisconnect(_runtimeId: string): Promise<void> {
+    // No-op in mock mode
+  }
+
+  async probeDriveAuthReady(_runtimeId: string): Promise<boolean> {
+    return false;
   }
 
   async continueDriveAuth(runtimeId: string): Promise<void> {
@@ -658,7 +698,7 @@ export class MockColabAdapter implements ColabBackendAdapter {
     this.db.updateRuntimeDriveMounted(runtimeId, true);
     const cb = state.pendingAuthCallbacks;
     state.pendingAuthCallbacks = null;
-    cb?.onMounted();
+    cb?.onMounted('dfs_ephemeral');
   }
 
   async cancelDriveAuth(runtimeId: string): Promise<void> {

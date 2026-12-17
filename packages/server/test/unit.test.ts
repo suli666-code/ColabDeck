@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
+import { DriveCredentialManager } from '../src/auth/drive-credentials.js';
 import { AccountManager } from '../src/auth/manager.js';
 import { createPkcePair } from '../src/auth/oauth.js';
 import { LiveColabAdapter } from '../src/colab/adapter.js';
@@ -16,6 +17,7 @@ import {
 } from '../src/colab/errors.js';
 import { HelperKernelManager, HelperKernelSession } from '../src/colab/helper-kernel.js';
 import { assertDeletablePath } from '../src/colab/path-guard.js';
+import { buildRcloneIniFromOAuth, parseRcloneDriveInput } from '../src/colab/rclone-config.js';
 import { ConnectionRefresher } from '../src/colab/refresher.js';
 import { ContentsDeleteError, RuntimeProxyClient } from '../src/colab/runtime-proxy.js';
 import {
@@ -30,6 +32,9 @@ import { ColabV2Client } from '../src/colab/v2-client.js';
 import { loadConfig } from '../src/config.js';
 import { CredentialVault } from '../src/db/crypto.js';
 import { ColabDeckDb } from '../src/db/sqlite.js';
+import { DriveSyncService } from '../src/services/drive-sync.js';
+import { EventBus } from '../src/services/event-bus.js';
+import { RuntimeService } from '../src/services/runtimes.js';
 import {
   extractTarGzBuffer,
   sanitizeRelativePath,
@@ -1671,6 +1676,815 @@ describe('WebSocket handshake timeout safety (no uncaughtException)', () => {
         s.destroy();
       }
       await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+});
+
+describe('rclone Drive auto-mount config, credential manager & fallback', () => {
+  it('parses rclone authorize output, raw token JSON, multi-section rclone.conf, and builds OAuth INI', () => {
+    const authPaste = `2026/12/17 15:00:00 NOTICE: Make sure your Redirect URL is set
+Paste the following into your remote machine --->
+{"access_token":"ya29.test-access","token_type":"Bearer","refresh_token":"1//0g-test-refresh","expiry":"2026-12-17T16:00:00Z"}
+<---End paste`;
+    const fromPaste = parseRcloneDriveInput({ configText: authPaste });
+    expect(fromPaste.tokenJson).toContain('1//0g-test-refresh');
+    expect(fromPaste.rcloneSectionIni).toContain('[colabdeck_drive]');
+    expect(fromPaste.rcloneSectionIni).toContain('type = drive');
+    expect(fromPaste.hasCustomClient).toBe(false);
+
+    expect(() =>
+      parseRcloneDriveInput({
+        configText: JSON.stringify({ access_token: 'only-access-no-refresh' }),
+      }),
+    ).toThrow(ColabApiError);
+
+    const multiIni = `
+[s3_backup]
+type = s3
+access_key_id = abc
+
+[my_gdrive]
+type = drive
+scope = drive
+client_id = custom-cid
+client_secret = custom-secret
+root_folder_id = folder-123
+token = {"access_token":"a","refresh_token":"r1"}
+unknown_extra = ignored
+
+[other_drive]
+type = drive
+token = {"access_token":"b","refresh_token":"r2"}
+`;
+    const selectedSpecific = parseRcloneDriveInput({
+      configText: multiIni,
+      remoteName: 'other_drive',
+    });
+    expect(selectedSpecific.remoteName).toBe('other_drive');
+    expect(selectedSpecific.tokenJson).toContain('"r2"');
+    expect(selectedSpecific.rcloneSectionIni).toContain('[colabdeck_drive]');
+
+    const firstDrive = parseRcloneDriveInput({ configText: multiIni });
+    expect(firstDrive.remoteName).toBe('my_gdrive');
+    expect(firstDrive.hasCustomClient).toBe(true);
+    expect(firstDrive.rootFolderId).toBe('folder-123');
+    expect(firstDrive.rcloneSectionIni).not.toContain('unknown_extra');
+
+    expect(() =>
+      parseRcloneDriveInput({ configText: multiIni, remoteName: 's3_backup' }),
+    ).toThrow(ColabApiError);
+
+    const built = buildRcloneIniFromOAuth({
+      clientId: 'cid-1',
+      clientSecret: 'csec-1',
+      accessToken: 'acc-1',
+      refreshToken: 'ref-1',
+      expiryDate: Date.parse('2026-12-17T18:00:00.000Z'),
+    });
+    expect(built.rcloneSectionIni).toContain('client_id = cid-1');
+    expect(built.rcloneSectionIni).toContain('client_secret = csec-1');
+    expect(built.tokenJson).toContain('"expiry":"2026-12-17T18:00:00.000Z"');
+  });
+
+  it('encrypts Drive credentials, resolves per-account vs global default, refreshes expiring OAuth tokens, and isolates invalid_grant', async () => {
+    const dir = makeTempDir('colabdeck-drv-creds-');
+    const config = loadConfig({
+      dataDir: dir,
+      initialMockMode: false,
+      envColabClientId: 'colab-id',
+      envColabClientSecret: 'colab-sec',
+    });
+    const db = new ColabDeckDb(config);
+    const bus = new EventBus();
+    const emitted: string[] = [];
+    bus.subscribe((ev) => emitted.push(ev.type));
+
+    try {
+      db.upsertAccount({
+        id: 'acct-1',
+        email: 'user1@gmail.com',
+        name: 'User 1',
+        scopes: ['profile', 'email'],
+        tokens: { accessToken: 't1', refreshToken: 'r1', expiryDate: Date.now() + 3600_000 },
+        isActive: true,
+      });
+      db.upsertAccount({
+        id: 'acct-2',
+        email: 'user2@gmail.com',
+        name: 'User 2',
+        scopes: ['profile', 'email'],
+        tokens: { accessToken: 't2', refreshToken: 'r2', expiryDate: Date.now() + 3600_000 },
+        isActive: false,
+      });
+
+      let refreshCalls = 0;
+      let forceInvalidGrant = false;
+      const mgr = new DriveCredentialManager(db, bus, {
+        refreshTokensFn: async () => {
+          refreshCalls += 1;
+          if (forceInvalidGrant) {
+            const err = new Error('invalid_grant') as Error & {
+              response?: { data?: { error?: string } };
+            };
+            err.response = { data: { error: 'invalid_grant' } };
+            throw err;
+          }
+          return {
+            accessToken: 'fresh-drive-access',
+            refreshToken: 'ref-acct-1',
+            expiryDate: Date.now() + 3600_000,
+          };
+        },
+      });
+
+      const globalCred = mgr.importRcloneConfig({
+        accountId: null,
+        label: 'Global Drive',
+        configText: JSON.stringify({
+          access_token: 'g-acc',
+          refresh_token: 'g-ref-secret-xyz',
+        }),
+        isDefault: true,
+      });
+      expect(globalCred.isDefault).toBe(true);
+      expect(emitted).toContain('drive.credentials_updated');
+
+      const rawRow = db.getDriveCredentialRow(globalCred.id)!;
+      expect(rawRow.encrypted_payload).toMatch(/^v1:/);
+      expect(rawRow.encrypted_payload).not.toContain('g-ref-secret-xyz');
+
+      // Expiring OAuth credential bound specifically to acct-1
+      const expiredOAuth = buildRcloneIniFromOAuth({
+        clientId: 'drv-cid',
+        clientSecret: 'drv-csec',
+        accessToken: 'stale-access',
+        refreshToken: 'ref-acct-1',
+        expiryDate: Date.now() - 60_000,
+      });
+      db.upsertDriveCredential({
+        accountId: 'acct-1',
+        source: 'oauth',
+        label: 'Acct1 OAuth Drive',
+        driveEmail: 'user1@gmail.com',
+        remoteName: 'colabdeck_drive',
+        hasCustomClient: true,
+        isDefault: false,
+        payload: {
+          source: 'oauth',
+          remoteName: 'colabdeck_drive',
+          rcloneSectionIni: expiredOAuth.rcloneSectionIni,
+          clientId: 'drv-cid',
+          clientSecret: 'drv-csec',
+          tokenJson: expiredOAuth.tokenJson,
+        },
+      });
+
+      // acct-2 falls back to global default
+      const resolved2 = await mgr.resolveForMount('acct-2');
+      expect(resolved2?.credentialId).toBe(globalCred.id);
+      expect(resolved2?.rcloneIni).toContain('g-ref-secret-xyz');
+
+      // acct-1 uses dedicated credential and auto-refreshes expiring token
+      const resolved1 = await mgr.resolveForMount('acct-1');
+      expect(refreshCalls).toBe(1);
+      expect(resolved1?.rcloneIni).toContain('fresh-drive-access');
+
+      // Force expiration again and test invalid_grant isolation
+      db.updateDriveCredentialPayload(resolved1!.credentialId, {
+        source: 'oauth',
+        remoteName: 'colabdeck_drive',
+        rcloneSectionIni: expiredOAuth.rcloneSectionIni,
+        clientId: 'drv-cid',
+        clientSecret: 'drv-csec',
+        tokenJson: expiredOAuth.tokenJson,
+      });
+      forceInvalidGrant = true;
+      await expect(mgr.resolveForMount('acct-1')).rejects.toMatchObject({
+        code: 'REAUTH_REQUIRED',
+      });
+      expect(db.getDriveCredentialSummary(resolved1!.credentialId)?.status).toBe('error');
+      // acct-2 global fallback remains healthy
+      expect((await mgr.resolveForMount('acct-2'))?.summary.status).toBe('active');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('LiveColabAdapter prefers rclone when configured and falls back to official dfs_ephemeral on failure, with DriveSync auto-polling completion', async () => {
+    const dir = makeTempDir('colabdeck-adapter-rclone-');
+    const config = loadConfig({ dataDir: dir, initialMockMode: false });
+    const db = new ColabDeckDb(config);
+    const bus = new EventBus();
+
+    try {
+      db.upsertAccount({
+        id: 'acct-live',
+        email: 'live@gmail.com',
+        name: 'Live User',
+        scopes: ['profile', 'email'],
+        tokens: { accessToken: 'tok', refreshToken: 'ref', expiryDate: Date.now() + 3600_000 },
+        isActive: true,
+      });
+      const accounts = new AccountManager(db);
+      const driveCredentials = new DriveCredentialManager(db, bus);
+      driveCredentials.importRcloneConfig({
+        accountId: 'acct-live',
+        configText: JSON.stringify({ access_token: 'acc', refresh_token: 'ref-live' }),
+        isDefault: true,
+      });
+
+      const mountDriveWithRclone = vi.fn();
+      const executePython = vi.fn();
+      const sendColabInputReply = vi.fn();
+      const kernels = {
+        getOrCreate: () => ({
+          mountDriveWithRclone,
+          executePython,
+          sendColabInputReply,
+          unmountRcloneDrive: vi.fn(),
+        }),
+        get: () => undefined,
+      } as unknown as HelperKernelManager;
+
+      const v1 = {
+        enableCredentialPropagation: vi.fn().mockResolvedValue({
+          consentRequired: true,
+          consentUrl: 'https://accounts.google.com/consent-fallback',
+        }),
+      } as unknown as ColabV1Client;
+
+      const adapter = new LiveColabAdapter({
+        db,
+        accounts,
+        v1,
+        v2: {} as ColabV2Client,
+        proxy: {} as RuntimeProxyClient,
+        kernels,
+        driveCredentials,
+      });
+      adapter.setRuntimeAuthResolver(() => ({
+        accountId: 'acct-live',
+        endpoint: 'ep-live',
+        baseUrl: 'http://127.0.0.1:9999',
+        proxyToken: 'ptok',
+      }));
+
+      // 1. Success path: rclone succeeds, official executePython is never called
+      mountDriveWithRclone.mockResolvedValueOnce({ ok: true, alreadyMounted: false });
+      const mountedMethods: Array<string | undefined> = [];
+      const res1 = await adapter.mountDrive('rt-1', {
+        onAuthRequired: () => {
+          throw new Error('Unexpected auth_required on rclone success');
+        },
+        onMounted: (m) => mountedMethods.push(m),
+        onCancelled: () => undefined,
+        onError: () => undefined,
+      });
+      expect(res1).toBe('mounted');
+      expect(mountedMethods).toEqual(['rclone']);
+      expect(executePython).not.toHaveBeenCalled();
+
+      // 2. Fallback path: rclone returns INVALID_GRANT -> marks credential error and triggers official dfs_ephemeral with fallback metadata
+      mountDriveWithRclone.mockResolvedValueOnce({
+        ok: false,
+        code: 'INVALID_GRANT',
+        error: 'Token revoked',
+      });
+      executePython.mockImplementationOnce(
+        async (_code: string, opts: { onColabAuthRequest?: (id: number, authType: 'dfs_ephemeral') => void }) => {
+          await opts.onColabAuthRequest?.(11, 'dfs_ephemeral');
+          return { stdout: '', stderr: '' };
+        },
+      );
+      const authEvents: Array<{ url: string; meta?: { fallbackFromRclone?: boolean; fallbackReason?: string } }> = [];
+      const res2 = await adapter.mountDrive('rt-2', {
+        onAuthRequired: (url, meta) => authEvents.push({ url, meta }),
+        onMounted: () => undefined,
+        onCancelled: () => undefined,
+        onError: () => undefined,
+      });
+      expect(res2).toBe('auth_required');
+      expect(authEvents).toHaveLength(1);
+      expect(authEvents[0].url).toBe('https://accounts.google.com/consent-fallback');
+      expect(authEvents[0].meta?.fallbackFromRclone).toBe(true);
+      expect(authEvents[0].meta?.fallbackReason).toBe('Token revoked');
+      expect(driveCredentials.listCredentials()[0].status).toBe('error');
+
+      // 3. DriveSyncService auto-opens browser once and polls probeDriveAuthReady -> auto-completes mount
+      vi.useFakeTimers();
+      let ready = false;
+      let continueCount = 0;
+      const openedUrls: string[] = [];
+      let mountedCb!: () => void;
+      const fakeAdapter = {
+        mountDrive: vi.fn().mockImplementation(async (_id: string, cb: { onAuthRequired: (u: string) => void; onMounted: (m?: string) => void }) => {
+          mountedCb = () => cb.onMounted('dfs_ephemeral');
+          cb.onAuthRequired('https://accounts.google.com/poll-consent');
+          return 'auth_required' as const;
+        }),
+        probeDriveAuthReady: vi.fn().mockImplementation(async () => ready),
+        continueDriveAuth: vi.fn().mockImplementation(async () => {
+          continueCount += 1;
+          mountedCb();
+        }),
+        cancelDriveAuth: vi.fn().mockResolvedValue(undefined),
+      };
+      const fakeRuntimeService = {
+        getRuntime: () => null,
+        setDriveMounted: vi.fn(),
+      };
+      const driveSync = new DriveSyncService({
+        getAdapter: () => fakeAdapter as never,
+        runtimeService: fakeRuntimeService as never,
+        eventBus: bus,
+        onOpenExternal: (u) => openedUrls.push(u),
+      });
+
+      const mountRes = await driveSync.mountDrive('rt-poll');
+      expect(mountRes.status).toBe('auth_required');
+      expect(openedUrls).toEqual(['https://accounts.google.com/poll-consent']);
+
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(continueCount).toBe(0);
+
+      ready = true;
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(continueCount).toBe(1);
+      expect(fakeRuntimeService.setDriveMounted).toHaveBeenCalledWith('rt-poll', true, true, 'dfs_ephemeral');
+      driveSync.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('HelperKernelSession.mountDriveWithRclone ensures parallel prep, fast mounts, dead-mount healing, and parses durationMs/timingsMs', async () => {
+    const session = new HelperKernelSession({
+      runtimeId: 'rt-rclone-script',
+      baseUrl: 'http://127.0.0.1:9999',
+      proxyToken: 'proxy-tok',
+    });
+
+    const seenScripts: string[] = [];
+    const execSpy = vi
+      .spyOn(session, 'executePython')
+      .mockImplementationOnce(async (script) => {
+        seenScripts.push(script);
+        return {
+          stdout:
+            '__COLABDECK_RCLONE_MOUNT__:{"ok": true, "alreadyMounted": false, "durationMs": 3250, "timingsMs": {"prepMs": 1400, "rcloneDownloadMs": 300, "rcloneExtractMs": 900, "mountMs": 1650, "workspaceMs": 200, "totalMs": 3250, "rcloneSource": "rclone_org", "fuseMethod": "symlink", "attempts": 1}}\n',
+          stderr: '',
+        };
+      })
+      .mockImplementationOnce(async (script) => {
+        seenScripts.push(script);
+        return {
+          stdout:
+            '__COLABDECK_RCLONE_MOUNT__:{"ok": false, "code": "FUSE_UNAVAILABLE", "error": "rclone 自动挂载失败: CRITICAL: Fatal error: failed to mount FUSE fs: fusermount3 not found"}\n',
+          stderr: '',
+        };
+      });
+
+    const okRes = await session.mountDriveWithRclone({
+      rcloneIni: '[colabdeck_drive]\ntype = drive\ntoken = {"refresh_token":"r"}\n',
+    });
+    expect(okRes).toEqual({
+      ok: true,
+      alreadyMounted: false,
+      durationMs: 3250,
+      timingsMs: {
+        prepMs: 1400,
+        rcloneDownloadMs: 300,
+        rcloneExtractMs: 900,
+        mountMs: 1650,
+        workspaceMs: 200,
+        totalMs: 3250,
+        rcloneSource: 'rclone_org',
+        fuseMethod: 'symlink',
+        attempts: 1,
+      },
+    });
+
+    const failRes = await session.mountDriveWithRclone({
+      rcloneIni: '[colabdeck_drive]\ntype = drive\ntoken = {"refresh_token":"r"}\n',
+    });
+    expect(failRes.ok).toBe(false);
+    expect(failRes.code).toBe('FUSE_UNAVAILABLE');
+    expect(failRes.error).toContain('CRITICAL: Fatal error');
+
+    expect(execSpy).toHaveBeenCalledTimes(2);
+    const script = seenScripts[0];
+    expect(script).toContain('ThreadPoolExecutor');
+    expect(script).toContain('Dir::Etc::sourcelist');
+    expect(script).toContain('/dev/shm/.rclone.zip');
+    expect(script).toContain('--speed-limit');
+    expect(script).toContain('--speed-time');
+    expect(script).toContain('github.com/rclone/rclone/releases');
+    expect(script).toContain('wait_sec=10.0');
+    expect(script).toContain('tmux_sockets = sorted(set(glob.glob("/tmp/tmux-*/*")))');
+    expect(script).toContain('unzip');
+    expect(script).toContain('_is_healthy_mount');
+    expect(script).toContain('--vfs-fast-fingerprint');
+    expect(script).toContain('--retries');
+    expect(script).toContain('--drive-pacer-min-sleep');
+    expect(script).toContain('oom_score_adj');
+    expect(script).toContain('/usr/local/bin/fusermount3');
+    expect(script).toContain('DEBIAN_FRONTEND');
+    expect(script).toContain('start_new_session=True');
+    expect(script).toContain('shared google drive client_id');
+    expect(script).not.toContain('--daemon');
+    expect(script).not.toContain('capture_output=True');
+  });
+
+  it('HelperKernelSession.acquirePriorityLock and isBusy protect mountDrive from concurrent telemetry and release cleanly on success and fallback', async () => {
+    const session = new HelperKernelSession({
+      runtimeId: 'rt-busy-tele',
+      baseUrl: 'http://127.0.0.1:9999',
+      proxyToken: 'proxy-tok',
+    });
+    expect(session.isBusy()).toBe(false);
+
+    const releaseA = session.acquirePriorityLock();
+    expect(session.isBusy()).toBe(true);
+    releaseA();
+    releaseA();
+    expect(session.isBusy()).toBe(false);
+
+    (session as unknown as { pendingExecutions: Map<string, unknown> }).pendingExecutions.set(
+      'exec-1',
+      {},
+    );
+    expect(session.isBusy()).toBe(true);
+    (session as unknown as { pendingExecutions: Map<string, unknown> }).pendingExecutions.clear();
+    expect(session.isBusy()).toBe(false);
+
+    let priorityLocks = 0;
+    let resolveConnect!: () => void;
+    const connectGate = new Promise<void>((res) => {
+      resolveConnect = res;
+    });
+    const collectDeepTelemetry = vi.fn().mockResolvedValue({
+      gpus: [
+        {
+          index: 0,
+          name: 'NVIDIA L4',
+          uuid: 'gpu-0',
+          utilizationGpuPct: 45,
+          memoryUsedMb: 4096,
+          memoryTotalMb: 24576,
+          temperatureC: 55,
+          powerDrawW: 40,
+          powerLimitW: 72,
+          clockSmMhz: 1800,
+        },
+      ],
+      processes: [],
+      helperPid: 100,
+      hasActiveWorkload: true,
+    });
+    const mountDriveWithRclone = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        alreadyMounted: false,
+        durationMs: 20,
+        timingsMs: {
+          prepMs: 12,
+          rcloneDownloadMs: 4,
+          rcloneExtractMs: 8,
+          mountMs: 6,
+          workspaceMs: 2,
+          totalMs: 20,
+          rcloneSource: 'rclone_org',
+          fuseMethod: 'symlink',
+          attempts: 1,
+        },
+      })
+      .mockRejectedValueOnce(new Error('transient kernel failure'));
+    const executePython = vi
+      .fn()
+      .mockResolvedValue({ stdout: 'DRIVE_MOUNT_OK\nWS_READY\n', stderr: '' });
+
+    const fakeKernel = {
+      acquirePriorityLock: () => {
+        priorityLocks += 1;
+        let done = false;
+        return () => {
+          if (done) return;
+          done = true;
+          priorityLocks = Math.max(0, priorityLocks - 1);
+        };
+      },
+      isBusy: () => priorityLocks > 0,
+      ensureConnected: vi.fn().mockImplementation(async () => {
+        await connectGate;
+      }),
+      mountDriveWithRclone,
+      executePython,
+      collectDeepTelemetry,
+    };
+    const kernels = {
+      get: () => fakeKernel,
+      getOrCreate: () => fakeKernel,
+    } as unknown as HelperKernelManager;
+    const proxy = {
+      getResources: vi.fn().mockResolvedValue({
+        ramUsedMb: 2048,
+        ramTotalMb: 16384,
+        diskUsedGb: 10,
+        diskTotalGb: 100,
+        gpuName: 'NVIDIA L4',
+        gpuUtilizationPct: 0,
+        gpuMemoryUsedMb: 0,
+        gpuMemoryTotalMb: 24576,
+      }),
+    } as unknown as RuntimeProxyClient;
+
+    const db = {
+      getManagedRuntimeRow: () => undefined,
+      updateRuntimeDriveMounted: vi.fn(),
+    } as unknown as ColabDeckDb;
+    const driveCredentials = {
+      resolveForMount: vi.fn().mockResolvedValue({
+        credentialId: 'drv-test',
+        rcloneIni: '[colabdeck_drive]\ntype = drive\n',
+        summary: {} as never,
+      }),
+      markCredentialError: vi.fn(),
+    } as unknown as DriveCredentialManager;
+
+    const adapter = new LiveColabAdapter({
+      db,
+      accounts: {} as never,
+      v1: {} as never,
+      v2: {} as never,
+      proxy,
+      kernels,
+      driveCredentials,
+    });
+    adapter.setRuntimeAuthResolver(() => ({
+      accountId: 'acc-1',
+      endpoint: 'ep-1',
+      baseUrl: 'http://127.0.0.1:9999',
+      proxyToken: 'proxy-tok',
+    }));
+
+    const mountedPayloads: Array<{
+      method?: string;
+      durationMs?: number;
+      timings?: { kernelMs?: number; prepMs?: number; mountMs?: number; totalMs: number };
+    }> = [];
+
+    const mountPromise = adapter.mountDrive('rt-busy-tele', {
+      onAuthRequired: () => undefined,
+      onMounted: (method, durationMs, timings) =>
+        mountedPayloads.push({ method, durationMs, timings }),
+      onCancelled: () => undefined,
+      onError: () => undefined,
+    });
+
+    // Synchronously protected before ensureConnected() even resolves
+    expect(fakeKernel.isBusy()).toBe(true);
+    const snapDuringMount = await adapter.getTelemetry('rt-busy-tele', 'deep');
+    expect(snapDuringMount.source).toBe('baseline');
+    expect(collectDeepTelemetry).not.toHaveBeenCalled();
+
+    resolveConnect();
+    await expect(mountPromise).resolves.toBe('mounted');
+    expect(fakeKernel.isBusy()).toBe(false);
+    expect(mountedPayloads).toHaveLength(1);
+    expect(mountedPayloads[0].method).toBe('rclone');
+    expect(mountedPayloads[0].durationMs).toBeGreaterThanOrEqual(1);
+    expect(mountedPayloads[0].timings).toMatchObject({
+      prepMs: 12,
+      mountMs: 6,
+      rcloneSource: 'rclone_org',
+      fuseMethod: 'symlink',
+      attempts: 1,
+    });
+    expect(typeof mountedPayloads[0].timings?.kernelMs).toBe('number');
+
+    const snapIdle = await adapter.getTelemetry('rt-busy-tele', 'deep');
+    expect(snapIdle.source).toBe('deep');
+    expect(collectDeepTelemetry).toHaveBeenCalledTimes(1);
+
+    // Fallback/error path also releases the priority lock cleanly
+    await expect(
+      adapter.mountDrive('rt-busy-tele', {
+        onAuthRequired: () => undefined,
+        onMounted: () => undefined,
+        onCancelled: () => undefined,
+        onError: () => undefined,
+      }),
+    ).resolves.toBe('mounted');
+    expect(fakeKernel.isBusy()).toBe(false);
+  });
+
+  it('RuntimeService.connectRuntime triggers onRuntimeReady before runtimes.updated without blocking on onRuntimeConnected', async () => {
+    const dir = makeTempDir('colabdeck-runtime-order-');
+    const config = loadConfig({ dataDir: dir, initialMockMode: false });
+    const db = new ColabDeckDb(config);
+    const bus = new EventBus();
+
+    let runtimeService!: RuntimeService;
+    try {
+      db.upsertAccount({
+        id: 'acct-order',
+        email: 'order@gmail.com',
+        name: 'Order User',
+        scopes: ['profile', 'email'],
+        tokens: { accessToken: 'tok', refreshToken: 'ref', expiryDate: Date.now() + 3600_000 },
+        isActive: true,
+      });
+      const accounts = new AccountManager(db);
+      let releaseSlowConnect!: () => void;
+      const slowConnectPromise = new Promise<void>((res) => {
+        releaseSlowConnect = res;
+      });
+      const fakeAdapter = {
+        assignRuntime: vi.fn().mockResolvedValue({
+          id: 'rt-order-1',
+          name: 'runtimes/rt-order-1',
+          endpoint: 'ep-order-1',
+          variant: 'DEFAULT',
+          accelerator: 'CPU',
+          shape: 'SHAPE_STANDARD',
+          baseUrl: 'http://127.0.0.1:9999',
+          proxyToken: 'ptok-order',
+          tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        }),
+        onRuntimeConnected: vi.fn().mockImplementation(() => slowConnectPromise),
+      };
+
+      runtimeService = new RuntimeService({
+        db,
+        accounts,
+        getAdapter: () => fakeAdapter as never,
+        eventBus: bus,
+        ledger: { startSession: vi.fn(), endSession: vi.fn() } as never,
+        ccuPoller: { refreshAccountNow: vi.fn().mockResolvedValue(undefined) } as never,
+      });
+      runtimeService.setBackgroundEnabled(true);
+
+      const order: string[] = [];
+      bus.subscribe((ev) => {
+        if (ev.type === 'runtimes.updated') {
+          order.push('runtimes.updated');
+        }
+      });
+      runtimeService.setLifecycleHooks({
+        onRuntimeReady: (rt) => {
+          order.push(`onRuntimeReady:${rt.id}`);
+        },
+      });
+
+      const rt = await runtimeService.connectRuntime({
+        accountId: 'acct-order',
+        variant: 'DEFAULT',
+        accelerator: 'CPU',
+        fallbackAccelerators: [],
+        highMem: false,
+        retryOnUnavailable: false,
+        retryIntervalSec: 10,
+        maxRetryAttempts: 1,
+      });
+
+      expect(rt.id).toBe('rt-order-1');
+      expect(fakeAdapter.onRuntimeConnected).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['onRuntimeReady:rt-order-1', 'runtimes.updated']);
+
+      releaseSlowConnect();
+      await slowConnectPromise;
+    } finally {
+      runtimeService?.stop();
+      db.close();
+    }
+  });
+});
+
+describe('Colab OAuth config resolution & token recovery', () => {
+  it('loadConfig loads dataDir/.env without mutating process.env and honors process.env and overrides precedence', () => {
+    const keys = [
+      'COLAB_OAUTH_CLIENT_ID',
+      'COLAB_OAUTH_CLIENT_SECRET',
+      'DRIVE_OAUTH_CLIENT_ID',
+      'DRIVE_OAUTH_CLIENT_SECRET',
+    ] as const;
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    for (const k of keys) {
+      delete process.env[k];
+    }
+
+    try {
+      const dir = makeTempDir('colabdeck-datadir-env-');
+      fs.writeFileSync(
+        path.join(dir, '.env'),
+        [
+          '# User dataDir config',
+          'COLAB_OAUTH_CLIENT_ID="datadir-colab-id"',
+          'COLAB_OAUTH_CLIENT_SECRET=datadir-colab-sec',
+          "DRIVE_OAUTH_CLIENT_ID='datadir-drive-id'",
+          'DRIVE_OAUTH_CLIENT_SECRET=datadir-drive-sec',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const cfgFromDataDir = loadConfig({ dataDir: dir });
+      expect(cfgFromDataDir.envColabClientId).toBe('datadir-colab-id');
+      expect(cfgFromDataDir.envColabClientSecret).toBe('datadir-colab-sec');
+      expect(cfgFromDataDir.envDriveClientId).toBe('datadir-drive-id');
+      expect(cfgFromDataDir.envDriveClientSecret).toBe('datadir-drive-sec');
+      expect(process.env.COLAB_OAUTH_CLIENT_ID).toBeUndefined();
+      expect(process.env.DRIVE_OAUTH_CLIENT_ID).toBeUndefined();
+
+      process.env.COLAB_OAUTH_CLIENT_ID = 'env-colab-id';
+      const cfgWithEnv = loadConfig({ dataDir: dir });
+      expect(cfgWithEnv.envColabClientId).toBe('env-colab-id');
+      expect(cfgWithEnv.envColabClientSecret).toBe('datadir-colab-sec');
+
+      const cfgWithOverride = loadConfig({
+        dataDir: dir,
+        envColabClientId: 'override-colab-id',
+      });
+      expect(cfgWithOverride.envColabClientId).toBe('override-colab-id');
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = saved[k];
+        }
+      }
+    }
+  });
+
+  it('AccountManager records error when Colab OAuth config is missing and recovers active status once saved', async () => {
+    const dir = makeTempDir('colabdeck-oauth-recover-');
+    const config = loadConfig({
+      dataDir: dir,
+      initialMockMode: false,
+      envColabClientId: '',
+      envColabClientSecret: '',
+    });
+    const db = new ColabDeckDb(config);
+
+    try {
+      db.upsertAccount({
+        id: 'acct-recover',
+        email: 'recover@gmail.com',
+        name: 'Recover User',
+        scopes: ['profile', 'email', 'https://www.googleapis.com/auth/colaboratory'],
+        tokens: {
+          accessToken: 'stale-access',
+          refreshToken: 'ref-tok',
+          expiryDate: Date.now() - 60_000,
+        },
+        status: 'active',
+        isActive: true,
+      });
+
+      let accountChanges = 0;
+      const refreshTokensFn = vi.fn().mockResolvedValue({
+        accessToken: 'fresh-access-token',
+        refreshToken: 'ref-tok',
+        expiryDate: Date.now() + 3600_000,
+      });
+      const mgr = new AccountManager(db, {
+        refreshTokensFn,
+        onAccountsChanged: () => {
+          accountChanges += 1;
+        },
+      });
+
+      await expect(mgr.getValidAccessToken('acct-recover')).rejects.toThrow(
+        'Missing Colab OAuth client configuration for token refresh',
+      );
+      expect(refreshTokensFn).not.toHaveBeenCalled();
+      expect(accountChanges).toBe(1);
+      expect(db.getAccountRow('acct-recover')).toMatchObject({
+        status: 'error',
+        status_message: 'Missing Colab OAuth client configuration for token refresh',
+      });
+
+      db.updateSettings({
+        colabOAuthClientId: 'new-cid',
+        colabOAuthClientSecret: 'new-csec',
+      });
+
+      const freshToken = await mgr.getValidAccessToken('acct-recover');
+      expect(freshToken).toBe('fresh-access-token');
+      expect(refreshTokensFn).toHaveBeenCalledTimes(1);
+      expect(refreshTokensFn).toHaveBeenCalledWith({
+        clientId: 'new-cid',
+        clientSecret: 'new-csec',
+        refreshToken: 'ref-tok',
+      });
+      expect(accountChanges).toBe(2);
+      expect(db.getAccountRow('acct-recover')).toMatchObject({
+        status: 'active',
+        status_message: null,
+      });
+    } finally {
+      db.close();
     }
   });
 });

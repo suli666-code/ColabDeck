@@ -2,6 +2,8 @@
 
 [简体中文](./README.md) | [English](./README.en.md)
 
+For step-by-step Google Cloud setup, see the [Chinese configuration guide](./docs/google-cloud-setup.md). Recommended for existing External projects: publish the app to production, then authorize Colab and Drive separately again to replace testing credentials. The guide also covers API enablement, Desktop OAuth, branding and domains, automatic Drive mounting, troubleshooting, and Personal mode for new single-account projects. Refresh tokens can still expire or be revoked.
+
 ColabDeck is a local Web & Electron desktop workbench for managing Google Colab runtimes, multi-account CCU quotas, interactive terminals, bidirectional file synchronization, training telemetry, and AI agent automation via MCP.
 
 ---

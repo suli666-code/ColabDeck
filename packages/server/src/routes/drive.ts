@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { type DriveChannel, DriveMutationSchema } from '@colab-deck/shared';
+import {
+  type DriveChannel,
+  DriveMutationSchema,
+  ImportDriveRcloneSchema,
+  StartDriveOAuthSchema,
+  UpdateDriveCredentialSchema,
+} from '@colab-deck/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ColabApiError } from '../colab/errors.js';
@@ -38,6 +44,43 @@ const JsonUploadSchema = z.object({
 });
 
 export function registerDriveRoutes(fastify: FastifyInstance, ctx: AppContext): void {
+  fastify.get('/api/drive/credentials', async () => {
+    return ctx.driveCredentials.getConfigStatus();
+  });
+
+  fastify.post('/api/drive/credentials/oauth/start', async (req) => {
+    const body = StartDriveOAuthSchema.parse(req.body ?? {});
+    return ctx.driveCredentials.startDriveOAuth(body);
+  });
+
+  fastify.get<{ Params: { state: string } }>(
+    '/api/drive/credentials/oauth/status/:state',
+    async (req) => {
+      const status = ctx.driveCredentials.getDriveOAuthStatus(req.params.state);
+      if (!status) {
+        throw new ColabApiError('VALIDATION_ERROR', 'Drive OAuth login state not found', 404);
+      }
+      return status;
+    },
+  );
+
+  fastify.post('/api/drive/credentials/import-rclone', async (req) => {
+    const body = ImportDriveRcloneSchema.parse(req.body ?? {});
+    const credential = ctx.driveCredentials.importRcloneConfig(body);
+    return { credential };
+  });
+
+  fastify.patch<{ Params: { id: string } }>('/api/drive/credentials/:id', async (req) => {
+    const body = UpdateDriveCredentialSchema.parse(req.body ?? {});
+    const credential = ctx.driveCredentials.updateCredential(req.params.id, body);
+    return { credential };
+  });
+
+  fastify.delete<{ Params: { id: string } }>('/api/drive/credentials/:id', async (req) => {
+    ctx.driveCredentials.deleteCredential(req.params.id);
+    return { ok: true };
+  });
+
   fastify.post<{ Params: { id: string } }>('/api/runtimes/:id/drive/mount', async (req) => {
     return ctx.driveSync.mountDrive(req.params.id);
   });

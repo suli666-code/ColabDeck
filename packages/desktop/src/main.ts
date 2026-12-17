@@ -301,11 +301,10 @@ app.whenReady().then(async () => {
       );
     } else if (ev.type === 'drive.auth_required') {
       if (!mainWindow || !mainWindow.isVisible()) {
-        showDesktopNotification(
-          'ColabDeck · 需要 Google Drive 挂载授权',
-          '请在授权页面点击“允许”，然后让 Codex 或点击界面完成挂载。',
-          windowIconPath,
-        );
+        const body = ev.fallbackFromRclone
+          ? `自动挂载已降级（${ev.fallbackReason || '请查看工作台'}）。已自动打开授权页，点击“允许”后将自动完成挂载。`
+          : '已尝试打开授权页面，点击“允许”后将自动完成挂载（也可在界面点击完成）。';
+        showDesktopNotification('ColabDeck · 需要 Google Drive 挂载授权', body, windowIconPath);
       }
     }
   });

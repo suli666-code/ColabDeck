@@ -6,6 +6,8 @@ import type {
   CcuInfo,
   DriveChannel,
   DriveEntry,
+  DriveMountMethod,
+  DriveMountTimings,
   RuntimeInstance,
   RuntimeOwnership,
   RuntimeShape,
@@ -13,6 +15,7 @@ import type {
   RuntimeVariant,
   TelemetrySnapshot,
 } from '@colab-deck/shared';
+import type { DriveCredentialManager } from '../auth/drive-credentials.js';
 import type { AccountManager } from '../auth/manager.js';
 import type { ColabDeckDb } from '../db/sqlite.js';
 import { ColabApiError } from './errors.js';
@@ -37,8 +40,11 @@ export interface DiscoveredRuntimeRecord extends ColabRuntimeRecord {
 }
 
 export interface DriveMountCallbacks {
-  onAuthRequired: (consentUrl: string) => void;
-  onMounted: () => void;
+  onAuthRequired: (
+    consentUrl: string,
+    meta?: { fallbackFromRclone?: boolean; fallbackReason?: string },
+  ) => void;
+  onMounted: (method?: DriveMountMethod, durationMs?: number, timings?: DriveMountTimings) => void;
   onCancelled: () => void;
   onError: (message: string) => void;
 }
@@ -74,8 +80,10 @@ export interface ColabBackendAdapter {
   touchKeepAlive?(runtimeId: string): Promise<void>;
 
   mountDrive(runtimeId: string, callbacks: DriveMountCallbacks): Promise<'mounted' | 'auth_required'>;
+  probeDriveAuthReady?(runtimeId: string): Promise<boolean>;
   continueDriveAuth(runtimeId: string): Promise<void>;
   cancelDriveAuth(runtimeId: string): Promise<void>;
+  onBeforeRuntimeDisconnect?(runtimeId: string): Promise<void>;
 
   listFiles(params: {
     channel: DriveChannel;
@@ -186,6 +194,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
   private readonly v2: ColabV2Client;
   private readonly proxy: RuntimeProxyClient;
   private readonly kernels: HelperKernelManager;
+  private readonly driveCredentials?: DriveCredentialManager;
   private readonly pendingDriveMounts = new Map<string, PendingLiveDriveMount>();
   private runtimeAuthResolver?: (runtimeId: string) => {
     accountId: string;
@@ -201,6 +210,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     v2: ColabV2Client;
     proxy: RuntimeProxyClient;
     kernels: HelperKernelManager;
+    driveCredentials?: DriveCredentialManager;
   }) {
     this.db = deps.db;
     this.accounts = deps.accounts;
@@ -208,6 +218,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     this.v2 = deps.v2;
     this.proxy = deps.proxy;
     this.kernels = deps.kernels;
+    this.driveCredentials = deps.driveCredentials;
   }
 
   setRuntimeAuthResolver(
@@ -293,7 +304,6 @@ export class LiveColabAdapter implements ColabBackendAdapter {
   async onRuntimeConnected(runtime: RuntimeInstance, proxyToken: string): Promise<void> {
     const session = this.kernels.getOrCreate(runtime.id, runtime.baseUrl, proxyToken);
     await session.ensureConnected().catch(() => undefined);
-    void session.disableTmuxStatusBar().catch(() => undefined);
   }
 
   async onRuntimeTokenRefreshed(
@@ -335,16 +345,18 @@ export class LiveColabAdapter implements ColabBackendAdapter {
       baseline.gpuUtilizationPct !== undefined && baseline.gpuUtilizationPct > 5,
     );
 
-    if (mode === 'deep') {
+    if (mode === 'deep' && !this.kernels.get?.(runtimeId)?.isBusy?.()) {
       try {
         const kernel = this.kernels.getOrCreate(runtimeId, baseUrl, proxyToken);
-        const deep = await kernel.collectDeepTelemetry();
-        if (deep.gpus.length > 0) {
-          gpus = deep.gpus;
+        if (!kernel.isBusy?.()) {
+          const deep = await kernel.collectDeepTelemetry();
+          if (deep.gpus.length > 0) {
+            gpus = deep.gpus;
+          }
+          processes = deep.processes;
+          hasActiveWorkload = deep.hasActiveWorkload;
+          resolvedMode = 'deep';
         }
-        processes = deep.processes;
-        hasActiveWorkload = deep.hasActiveWorkload;
-        resolvedMode = 'deep';
       } catch {
         // Fall back gracefully to baseline
       }
@@ -380,16 +392,124 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     await kernel.killProcess(pid, signal);
   }
 
+  async onBeforeRuntimeDisconnect(runtimeId: string): Promise<void> {
+    const kernel = this.kernels.get(runtimeId);
+    if (!kernel) return;
+    await Promise.race([
+      kernel.unmountRcloneDrive(8000),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 8500);
+        t.unref?.();
+      }),
+    ]).catch(() => undefined);
+  }
+
   async mountDrive(
     runtimeId: string,
     callbacks: DriveMountCallbacks,
   ): Promise<'mounted' | 'auth_required'> {
+    const mountStartedMs = Date.now();
     const { accountId, endpoint, baseUrl, proxyToken } = this.getRuntimeProxyAuth(runtimeId);
     const kernel = this.kernels.getOrCreate(runtimeId, baseUrl, proxyToken);
+
+    let fallbackFromRclone = false;
+    let fallbackReason: string | undefined;
+
+    if (this.driveCredentials) {
+      const releasePriority =
+        typeof kernel.acquirePriorityLock === 'function'
+          ? kernel.acquirePriorityLock()
+          : () => undefined;
+      try {
+        const [, resolved] = await Promise.all([
+          typeof kernel.ensureConnected === 'function'
+            ? kernel.ensureConnected().catch(() => undefined)
+            : Promise.resolve(),
+          this.driveCredentials.resolveForMount(accountId),
+        ]);
+        if (resolved) {
+          const rcloneRes = await kernel.mountDriveWithRclone({
+            rcloneIni: resolved.rcloneIni,
+            timeoutMs: 120_000,
+          });
+          if (rcloneRes.ok) {
+            if (this.db.getManagedRuntimeRow(runtimeId)) {
+              this.db.updateRuntimeDriveMounted(runtimeId, true);
+            }
+            const method: DriveMountMethod = rcloneRes.alreadyMounted ? 'existing' : 'rclone';
+            const totalMs = Math.max(1, Date.now() - mountStartedMs);
+            const pyTotalMs = rcloneRes.timingsMs?.totalMs ?? rcloneRes.durationMs ?? 0;
+            const kernelMs = pyTotalMs > 0 ? Math.max(0, totalMs - pyTotalMs) : undefined;
+            const timings: DriveMountTimings = {
+              ...(kernelMs !== undefined ? { kernelMs } : {}),
+              ...(rcloneRes.timingsMs?.prepMs !== undefined ? { prepMs: rcloneRes.timingsMs.prepMs } : {}),
+              ...(rcloneRes.timingsMs?.rcloneDownloadMs !== undefined
+                ? { rcloneDownloadMs: rcloneRes.timingsMs.rcloneDownloadMs }
+                : {}),
+              ...(rcloneRes.timingsMs?.rcloneExtractMs !== undefined
+                ? { rcloneExtractMs: rcloneRes.timingsMs.rcloneExtractMs }
+                : {}),
+              ...(rcloneRes.timingsMs?.mountMs !== undefined ? { mountMs: rcloneRes.timingsMs.mountMs } : {}),
+              ...(rcloneRes.timingsMs?.workspaceMs !== undefined
+                ? { workspaceMs: rcloneRes.timingsMs.workspaceMs }
+                : {}),
+              totalMs,
+              ...(rcloneRes.timingsMs?.rcloneSource ? { rcloneSource: rcloneRes.timingsMs.rcloneSource } : {}),
+              ...(rcloneRes.timingsMs?.fuseMethod ? { fuseMethod: rcloneRes.timingsMs.fuseMethod } : {}),
+              ...(rcloneRes.timingsMs?.attempts !== undefined ? { attempts: rcloneRes.timingsMs.attempts } : {}),
+            };
+            console.info(
+              `[ColabDeck][DriveMount] runtime=${runtimeId} method=${method} total=${totalMs}ms kernel=${timings.kernelMs ?? 0}ms prep=${timings.prepMs ?? 0}ms(dl=${timings.rcloneDownloadMs ?? 0}ms,ex=${timings.rcloneExtractMs ?? 0}ms,src=${timings.rcloneSource ?? '-'}) mount=${timings.mountMs ?? 0}ms ws=${timings.workspaceMs ?? 0}ms fuse=${timings.fuseMethod ?? '-'} attempts=${timings.attempts ?? 1}`,
+            );
+            callbacks.onMounted(method, totalMs, timings);
+            return 'mounted';
+          }
+
+          fallbackFromRclone = true;
+          fallbackReason = rcloneRes.error || 'rclone 自动挂载失败，已降级为官方授权';
+          if (rcloneRes.code === 'INVALID_GRANT') {
+            this.driveCredentials.markCredentialError(resolved.credentialId, fallbackReason);
+          }
+        }
+      } catch (err) {
+        fallbackFromRclone = true;
+        fallbackReason = err instanceof Error ? err.message : String(err);
+      } finally {
+        releasePriority();
+      }
+    }
+
+    return this.mountDriveOfficial({
+      runtimeId,
+      accountId,
+      endpoint,
+      kernel,
+      callbacks,
+      fallbackFromRclone,
+      fallbackReason,
+      startedMs: mountStartedMs,
+    });
+  }
+
+  private async mountDriveOfficial(params: {
+    runtimeId: string;
+    accountId: string;
+    endpoint: string;
+    kernel: ReturnType<HelperKernelManager['getOrCreate']>;
+    callbacks: DriveMountCallbacks;
+    fallbackFromRclone?: boolean;
+    fallbackReason?: string;
+    startedMs?: number;
+  }): Promise<'mounted' | 'auth_required'> {
+    const { runtimeId, accountId, endpoint, kernel, callbacks } = params;
+    const authMeta = params.fallbackFromRclone
+      ? { fallbackFromRclone: true, fallbackReason: params.fallbackReason }
+      : undefined;
+
     const mountScript = [
       'import os',
       'from google.colab import drive',
-      'if os.path.isdir("/content/drive/MyDrive") or os.path.isdir("/content/drive/My Drive"):',
+      'if os.path.ismount("/content/drive") or os.path.ismount("/content/drive/MyDrive"):',
       '    print("DRIVE_ALREADY_MOUNTED")',
       'else:',
       '    drive.mount("/content/drive", force_remount=False, timeout_ms=180000)',
@@ -437,7 +557,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
                     callbacks,
                     completionPromise,
                   });
-                  callbacks.onAuthRequired(propagated.consentUrl || '');
+                  callbacks.onAuthRequired(propagated.consentUrl || '', authMeta);
                   if (!settled) {
                     settled = true;
                     resolve('auth_required');
@@ -456,7 +576,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
                 callbacks,
                 completionPromise,
               });
-              callbacks.onAuthRequired(prop.consentUrl || '');
+              callbacks.onAuthRequired(prop.consentUrl || '', authMeta);
               if (!settled) {
                 settled = true;
                 resolve('auth_required');
@@ -495,7 +615,15 @@ export class LiveColabAdapter implements ColabBackendAdapter {
           if (this.db.getManagedRuntimeRow(runtimeId)) {
             this.db.updateRuntimeDriveMounted(runtimeId, true);
           }
-          callbacks.onMounted();
+          const method: DriveMountMethod = res.stdout.includes('DRIVE_ALREADY_MOUNTED')
+            ? 'existing'
+            : 'dfs_ephemeral';
+          const durationMs = params.startedMs ? Date.now() - params.startedMs : undefined;
+          callbacks.onMounted(
+            method,
+            durationMs,
+            durationMs !== undefined ? { totalMs: durationMs } : undefined,
+          );
           resolveCompletion();
           if (!settled) {
             settled = true;
@@ -513,6 +641,23 @@ export class LiveColabAdapter implements ColabBackendAdapter {
           }
         });
     });
+  }
+
+  async probeDriveAuthReady(runtimeId: string): Promise<boolean> {
+    const pending = this.pendingDriveMounts.get(runtimeId);
+    if (!pending) return false;
+    try {
+      const accessToken = await this.accounts.getValidAccessToken(pending.accountId);
+      const res = await this.v1.enableCredentialPropagation({
+        accessToken,
+        endpoint: pending.endpoint,
+        authType: pending.authType,
+        dryRun: true,
+      });
+      return !res.consentRequired;
+    } catch {
+      return false;
+    }
   }
 
   async continueDriveAuth(runtimeId: string): Promise<void> {
@@ -887,19 +1032,30 @@ export class LiveColabAdapter implements ColabBackendAdapter {
       };
     }
 
-    await Promise.race([
-      kernel.disableTmuxStatusBar().catch(() => undefined),
-      new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 1200);
-        t.unref?.();
-      }),
-    ]);
+    if (!kernel.isBusy?.()) {
+      await Promise.race([
+        kernel.disableTmuxStatusBar().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1200);
+          t.unref?.();
+        }),
+      ]);
+    }
 
     const upstream = await createLiveColabTtyUpstream({ baseUrl, proxyToken, handlers });
-    const followUp = setTimeout(() => {
-      void kernel.disableTmuxStatusBar().catch(() => undefined);
-    }, 1200);
-    followUp.unref?.();
+    const scheduleTmuxCleanup = (delayMs: number, retriesLeft: number) => {
+      const timer = setTimeout(() => {
+        if (kernel.isBusy?.()) {
+          if (retriesLeft > 0) {
+            scheduleTmuxCleanup(3000, retriesLeft - 1);
+          }
+          return;
+        }
+        void kernel.disableTmuxStatusBar().catch(() => undefined);
+      }, delayMs);
+      timer.unref?.();
+    };
+    scheduleTmuxCleanup(kernel.isBusy?.() ? 3500 : 1200, 3);
     return upstream;
   }
 

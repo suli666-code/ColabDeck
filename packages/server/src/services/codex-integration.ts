@@ -150,7 +150,7 @@ description: 通过本机 ColabDeck 桌面端自动化操控 Google Colab GPU/TP
    - 使用 \`terminal_send\` 向桌面端共享实时终端输入训练命令。用户在 ColabDeck 窗口里能看到与你完全同步的滚动终端输出，并可随时人工接管。
    - **长耗时训练值守**：启动训练后，循环调用 \`watch_training\`（每次可等待 20~60 秒，传入上次返回的 \`sinceSeq\` 避免重复读旧日志）。该工具会自动折叠 \`tqdm\` 进度条刷屏并剥离 ANSI 颜色码，捕获到异常（CUDA OOM / Traceback / NaN）、实例被抢占或训练完成时会立刻唤醒返回并触发桌面系统通知。
    - **旁路诊断不打断前台**：训练在前台终端跑着时，如需查目录、读完整日志、看进程或修改小脚本，请使用 \`exec_background\` 在后台辅助通道执行，不要往正在跑训练的前台终端硬塞命令。
-4. **Google Drive 挂载授权**：调用 \`mount_drive\` 若返回需要授权（\`auth_required\`），桌面端会自动弹出系统浏览器授权页。提示用户点击“允许”后，调用 \`continue_drive_auth\` 完成挂载。
+4. **Google Drive 自动挂载与授权**：若用户已在 ColabDeck 中配置过一次性 Google Drive 自动挂载凭据（rclone / Drive OAuth），\`connect_runtime\` 默认会等待自动挂载并打通 \`/content/workspace\`（无需人工授权）；若未配置或自动挂载降级官方流程，调用 \`mount_drive\` 返回 \`auth_required\` 时会自动拉起浏览器并后台检测授权完成，也可提示用户点击“允许”后调用 \`continue_drive_auth\`。
 5. **异常与算力释放策略**：
    - **训练报错时保留算力卡**，第一时间读取堆栈诊断原因、修改代码或调整参数后重跑。
    - **训练正常完成时默认保留算力卡**，并按需用 \`download_to_local_path\` 将模型权重、图表或日志下载回本机。仅在用户明确交代“跑完关机 / 释放算力”时，才调用 \`disconnect_runtime\` 释放实例。

@@ -4,6 +4,12 @@
 
 ColabDeck 是一个面向 Google Colab 算力管理、远程交互终端、双向文件同步、训练监控与 AI Agent（MCP）自动化的本地 Web / Electron 桌面工作台。
 
+## 首次配置：推荐先配置长期令牌
+
+请按 [Google Cloud 全流程配置教程](./docs/google-cloud-setup.md) 操作。**第一推荐：将已有 External 项目发布为正式版，再分别重新授权 Colab 和 Drive**，避免测试模式每 7 天重新登录。教程逐步说明项目创建、两个 API 的启用、品牌页面与域名、Desktop OAuth 客户端、权限配置、令牌换发、自动挂载验证及故障恢复；另附新建单账号应用的 Personal 模式流程。
+
+「长期」表示可用刷新令牌持续换取短期访问令牌，不保证永久有效。完整更新说明见 [更新日志](./CHANGELOG.md)。
+
 ---
 
 ## 核心特性
@@ -12,6 +18,7 @@ ColabDeck 是一个面向 Google Colab 算力管理、远程交互终端、双�
 - **GPU / TPU / CPU 运行时管理与 CCU 监控**：统一管理多个 Colab Runtime（连接、保活、释放），实时轮询各账号的 CCU 余额、消耗速率与可用加速器规格。
 - **稳定交互式终端（xterm.js）**：内置 `TerminalBridge`，支持多标签会话隔离、输出控制序列清洗以及上游瞬断时的自动令牌刷新与透明重连。
 - **Google Drive 与本地目录双向同步**：提供独立文件管理器停靠栏，支持 Colab SSD 与已挂载 Google Drive 的浏览、文本预览/写入、打包上传（POSIX tar.gz）、文件夹下载与本地目录同步。
+- **Google Drive 一次授权、后续实例自动挂载**：支持自建 Desktop OAuth 客户端或导入 rclone 配置，凭据可按账号绑定或设为全局默认。新实例优先使用 rclone FUSE 自动挂载，界面显示挂载方式、耗时与失败后的官方授权入口。
 - **遥测监控与后台训练任务**：通过 Helper Kernel 与遥测服务实时采集 GPU 显存/温度/功耗/利用率、系统内存与 CUDA 训练进程，支持终止指定 PID、后台命令执行与训练状态追踪。
 - **算力使用账本**：自动记录各账号和实例的运行时长与 CCU 消耗，支持账本查看与导出。
 - **Electron 桌面端与 MCP Bridge**：支持系统托盘后台常驻、桌面通知，以及通过 stdio MCP Server（20 个工具）无缝对接 Codex 等 AI 编程助手。
@@ -48,6 +55,8 @@ pnpm install
 
 ### 2. 配置环境变量
 
+真实账号使用前，先完成 [Google Cloud 配置与长期令牌授权](./docs/google-cloud-setup.md)。也可在桌面端账号管理弹窗配置 Colab、Drive 客户端并加密保存，无需手动编辑文件。Windows 桌面端支持读取 `%LOCALAPPDATA%\colab-deck\.env`。
+
 复制 `.env.example` 为 `.env`：
 
 ```bash
@@ -62,6 +71,8 @@ cp .env.example .env
 | `COLAB_DECK_DATA_DIR` | 系统本地应用数据目录 | SQLite 数据库（`colab-deck.db`）与主密钥（`master.key`）存储目录 |
 | `COLAB_OAUTH_CLIENT_ID` | 空 | Google OAuth 2.0 Client ID（Live 模式必需，也可在运行时通过设置接口写入并加密保存） |
 | `COLAB_OAUTH_CLIENT_SECRET` | 空 | Google OAuth 2.0 Client Secret（Live 模式必需） |
+| `DRIVE_OAUTH_CLIENT_ID` | 空 | Drive 自动挂载用 Desktop Client ID，也可在账号管理弹窗单独配置 |
+| `DRIVE_OAUTH_CLIENT_SECRET` | 空 | 与 Drive Client ID 配对的 Secret；保存客户端后仍需完成一次浏览器 Drive 授权 |
 | `COLAB_MOCK` | `0` | 设为 `1` 可启用离线 Mock 模式，无需 Google 账号即可体验全部工作台功能 |
 
 ### 3. 启动开发或生产模式

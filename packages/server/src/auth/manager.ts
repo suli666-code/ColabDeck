@@ -216,7 +216,9 @@ export class AccountManager {
       return existing;
     }
 
-    const refreshPromise = (async () => {
+    let refreshPromise!: Promise<string>;
+    refreshPromise = (async () => {
+      await Promise.resolve();
       try {
         if (!tokens.refreshToken) {
           throw new Error('invalid_grant: missing refresh token');
@@ -231,6 +233,9 @@ export class AccountManager {
           refreshToken: tokens.refreshToken,
         });
         this.db.updateAccountTokens(accountId, nextTokens);
+        if (row.status !== 'active') {
+          this.onAccountsChanged?.();
+        }
         return nextTokens.accessToken;
       } catch (err) {
         if (isInvalidGrantError(err)) {
@@ -252,7 +257,9 @@ export class AccountManager {
         this.onAccountsChanged?.();
         throw err;
       } finally {
-        this.refreshInFlight.delete(accountId);
+        if (this.refreshInFlight.get(accountId) === refreshPromise) {
+          this.refreshInFlight.delete(accountId);
+        }
       }
     })();
 
