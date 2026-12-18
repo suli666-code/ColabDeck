@@ -110,9 +110,13 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
   const mockAdapter = new MockColabAdapter({ db, accounts, driveCredentials });
   const getAdapter = (): ColabBackendAdapter => (db.getSettings().mockMode ? mockAdapter : liveAdapter);
 
-  const ledger = new LedgerService({ db, eventBus });
-
   let runtimeService!: RuntimeService;
+  const ledger = new LedgerService({
+    db,
+    eventBus,
+    getAccounts: () => accounts.listAccounts(),
+    getRuntimes: () => runtimeService.getAllRuntimes(),
+  });
   const ccuPoller = new CcuPollerService({
     db,
     accounts,
@@ -132,6 +136,11 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
   });
 
   liveAdapter.setRuntimeAuthResolver((id) => runtimeService.getRuntimeProxyAuth(id));
+  eventBus.subscribe((event) => {
+    if (event.type === 'accounts.updated' || event.type === 'runtimes.updated') {
+      eventBus.emit({ type: 'ledger.updated', summary: ledger.getSummary() });
+    }
+  });
   accounts.setOnAccountsChanged(() => {
     const list = accounts.listAccounts();
     eventBus.emit({ type: 'accounts.updated', accounts: list });
@@ -396,9 +405,8 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
         triggerRuntimeReady(rt);
       }
     }
-    if (accounts.listAccounts().some((a) => a.status === 'active' && a.ccu === null)) {
-      void ccuPoller.refreshAllNow().catch(() => undefined);
-    }
+    // Cached balances may predate a long shutdown or a client change.
+    void ccuPoller.refreshAllNow().catch(() => undefined);
   };
 
   if (options.startBackground !== false) {

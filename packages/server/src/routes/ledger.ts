@@ -1,4 +1,3 @@
-import { REFERENCE_CCU_RATES } from '@colab-deck/shared';
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../context.js';
 
@@ -11,11 +10,8 @@ export function registerLedgerRoutes(fastify: FastifyInstance, ctx: AppContext):
   });
 
   fastify.get<{ Querystring: { month?: string } }>('/api/ledger/summary', async (req) => {
-    const activeBurn = ctx.runtimeService
-      .getAllRuntimes()
-      .reduce((sum, r) => sum + (REFERENCE_CCU_RATES[r.accelerator] ?? 0), 0);
     return {
-      summary: ctx.ledger.getSummary(req.query.month, activeBurn),
+      summary: ctx.ledger.getSummary(req.query.month),
     };
   });
 

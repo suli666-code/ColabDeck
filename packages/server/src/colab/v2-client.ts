@@ -5,9 +5,10 @@ import {
   type RuntimeShape,
   type RuntimeSpecInfo,
   type RuntimeVariant,
+  type SubscriptionTier,
 } from '@colab-deck/shared';
 import { mapGoogleRpcError, parseColabJson } from './errors.js';
-import { normalizeAccelerator } from './v1-client.js';
+import { normalizeAccelerator, normalizeTier } from './v1-client.js';
 
 export interface ColabRuntimeRecord {
   id: string;
@@ -120,6 +121,16 @@ export class ColabV2Client {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     };
+  }
+
+  async getSubscriptionTier(accessToken: string): Promise<SubscriptionTier> {
+    const res = await fetch(`${this.baseUrl}/v1beta/subscription`, {
+      headers: this.headers(accessToken),
+      signal: AbortSignal.timeout(5000),
+    });
+    const text = await res.text();
+    if (!res.ok) throw mapGoogleRpcError(res.status, text);
+    return normalizeTier(parseColabJson<{ tier?: string }>(text).tier);
   }
 
   async listRuntimeSpecs(accessToken: string): Promise<RuntimeSpecInfo[]> {

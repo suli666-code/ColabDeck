@@ -19,6 +19,7 @@ export class CcuPollerService {
 
   private timer: NodeJS.Timeout | null = null;
   private readonly backoffByAccount = new Map<string, BackoffState>();
+  private readonly inFlight = new Map<string, Promise<AccountSummary>>();
 
   constructor(deps: {
     db: ColabDeckDb;
@@ -36,9 +37,9 @@ export class CcuPollerService {
 
   start(): void {
     this.stop();
-    const intervalSec = Math.max(15, this.db.getSettings().ccuPollIntervalSec);
+    const intervalSec = Math.max(15, this.db.getCcuPollIntervalSec());
     this.timer = setInterval(() => {
-      void this.pollCycle();
+      void this.pollCycle().catch(() => undefined);
     }, intervalSec * 1000);
     this.timer.unref?.();
   }
@@ -68,11 +69,10 @@ export class CcuPollerService {
 
       try {
         await this.refreshAccountInternal(account.id);
-        this.backoffByAccount.delete(account.id);
         changed = true;
       } catch (err) {
+        changed = true;
         if (err instanceof ColabApiError && err.code === 'REAUTH_REQUIRED') {
-          changed = true;
           continue;
         }
         const prevErrors = state?.consecutiveErrors ?? 0;
@@ -93,29 +93,36 @@ export class CcuPollerService {
     }
   }
 
-  private async refreshAccountInternal(accountId: string): Promise<AccountSummary> {
-    const adapter = this.getAdapter();
-    const activeAccs = this.getActiveAccelerators(accountId);
-    const ccu = await adapter.getUserInfo(accountId, activeAccs);
-    return this.accounts.updateAccountCcu(accountId, ccu);
+  private refreshAccountInternal(accountId: string): Promise<AccountSummary> {
+    const pending = this.inFlight.get(accountId);
+    if (pending) return pending;
+    const request = this.getAdapter().getUserInfo(accountId, this.getActiveAccelerators(accountId))
+      .then((ccu) => {
+        this.backoffByAccount.delete(accountId);
+        return this.accounts.updateAccountCcu(accountId, ccu);
+      })
+      .catch((err) => {
+        this.accounts.markCcuRefreshFailed(accountId);
+        throw err;
+      })
+      .finally(() => this.inFlight.delete(accountId));
+    this.inFlight.set(accountId, request);
+    return request;
   }
 
   async refreshAccountNow(accountId: string): Promise<AccountSummary> {
-    const updated = await this.refreshAccountInternal(accountId);
-    this.backoffByAccount.delete(accountId);
-    this.eventBus.emit({
-      type: 'accounts.updated',
-      accounts: this.accounts.listAccounts(),
-    });
-    return updated;
+    try {
+      return await this.refreshAccountInternal(accountId);
+    } finally {
+      this.eventBus.emit({ type: 'accounts.updated', accounts: this.accounts.listAccounts() });
+    }
   }
 
   async refreshAllNow(): Promise<AccountSummary[]> {
     const accounts = this.accounts.listAccounts();
-    for (const account of accounts) {
-      if (account.status === 'reauth_required') continue;
-      await this.refreshAccountInternal(account.id).catch(() => undefined);
-    }
+    await Promise.allSettled(accounts
+      .filter((account) => account.status !== 'reauth_required')
+      .map((account) => this.refreshAccountInternal(account.id)));
     const latest = this.accounts.listAccounts();
     this.eventBus.emit({
       type: 'accounts.updated',

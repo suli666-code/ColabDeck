@@ -7,6 +7,7 @@ import { Cpu, Loader2, X } from 'lucide-react';
 import React, { useState } from 'react';
 import { api } from '../api/client';
 import { useColabDeck } from '../api/ColabDeckContext';
+import { formatBalance } from './ccu';
 
 const ALL_ACCELERATORS: AcceleratorModel[] = ['A100', 'L4', 'T4', 'V5E1', 'V28', 'CPU'];
 
@@ -97,7 +98,7 @@ export const LaunchModal: React.FC<{ open: boolean; onClose: () => void }> = ({
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.email} ({a.ccu?.subscriptionTier ?? 'NONE'} ·{' '}
-                  {a.ccu ? `${a.ccu.paidComputeUnitsBalance.toFixed(1)} CU` : '--'})
+                  {formatBalance(a)})
                 </option>
               ))}
             </select>

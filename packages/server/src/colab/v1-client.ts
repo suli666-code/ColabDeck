@@ -4,11 +4,11 @@ import {
   REFERENCE_CCU_RATES,
   type SubscriptionTier,
 } from '@colab-deck/shared';
-import { mapGoogleRpcError, parseColabJson } from './errors.js';
+import { ColabApiError, mapGoogleRpcError, parseColabJson } from './errors.js';
 
 export interface RawUserInfoResponse {
   subscriptionTier?: string;
-  paidComputeUnitsBalance?: number;
+  paidComputeUnitsBalance?: number | string;
   consumptionRateHourly?: number;
   assignmentsCount?: number;
   eligibleAccelerators?: Array<
@@ -31,7 +31,7 @@ export interface CredentialPropagationResult {
 
 const VALID_ACCELERATORS = new Set<AcceleratorModel>(['T4', 'L4', 'A100', 'V5E1', 'V28', 'CPU']);
 
-function normalizeTier(raw?: string): SubscriptionTier {
+export function normalizeTier(raw?: string): SubscriptionTier {
   switch (raw) {
     case 'PRO':
     case 'SUBSCRIPTION_TIER_PRO':
@@ -80,6 +80,7 @@ export class ColabV1Client {
       {
         method: 'GET',
         headers: this.commonHeaders(accessToken),
+        signal: AbortSignal.timeout(8000),
       },
     );
 
@@ -88,7 +89,44 @@ export class ColabV1Client {
       throw mapGoogleRpcError(res.status, bodyText);
     }
 
-    const raw = parseColabJson<RawUserInfoResponse>(bodyText);
+    return this.parseUsage(parseColabJson<RawUserInfoResponse>(bodyText), activeAccelerators);
+  }
+
+  // Colab CLI's usage endpoint accepts a Colab OAuth token even when the
+  // project cannot call the older colab.pa.googleapis.com user-info API.
+  async getSessionUsage(accessToken: string, activeAccelerators: AcceleratorModel[]): Promise<CcuInfo> {
+    const res = await fetch('https://colab.research.google.com/tun/m/ccu-info?authuser=0', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'X-Colab-Client-Agent': 'ColabDeck',
+        Accept: 'application/json',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await res.text();
+    if (!res.ok) throw mapGoogleRpcError(res.status, text);
+    const raw = parseColabJson<{
+      currentBalance?: number | string;
+      consumptionRateHourly?: number;
+      assignmentsCount?: number;
+      eligibleGpus?: string[];
+      eligibleTpus?: string[];
+    }>(text);
+    return this.parseUsage({
+      paidComputeUnitsBalance: raw.currentBalance,
+      consumptionRateHourly: raw.consumptionRateHourly,
+      assignmentsCount: raw.assignmentsCount,
+      eligibleAccelerators: ['CPU', ...(raw.eligibleGpus ?? []), ...(raw.eligibleTpus ?? [])],
+    }, activeAccelerators);
+  }
+
+  private parseUsage(raw: RawUserInfoResponse, activeAccelerators: AcceleratorModel[]): CcuInfo {
+    const value = raw.paidComputeUnitsBalance;
+    if ((typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) ||
+        !Number.isFinite(Number(value))) {
+      throw new ColabApiError('INTERNAL_ERROR', 'Colab 未返回有效的 CU 余额', 502);
+    }
     const eligibleSet = new Set<AcceleratorModel>();
     for (const item of raw.eligibleAccelerators ?? []) {
       if (typeof item === 'string') {
@@ -104,7 +142,7 @@ export class ColabV1Client {
       eligibleSet.add('CPU');
     }
 
-    const balance = Number(raw.paidComputeUnitsBalance ?? 0);
+    const balance = Number(value);
     const liveRate = Number(raw.consumptionRateHourly ?? 0);
     let rate = liveRate;
     let rateSource: 'live' | 'estimated' = 'live';

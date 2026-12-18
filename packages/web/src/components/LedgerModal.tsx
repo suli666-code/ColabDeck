@@ -1,5 +1,5 @@
 import type { UsageSession } from '@colab-deck/shared';
-import { Download, Flame, Receipt, X } from 'lucide-react';
+import { Download, Flame, Receipt, RefreshCw, X } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import {
   Bar,
@@ -12,13 +12,18 @@ import {
 } from 'recharts';
 import { api } from '../api/client';
 import { useColabDeck } from '../api/ColabDeckContext';
+import { balanceStatus, formatBalance } from './ccu';
 
 export const LedgerModal: React.FC<{ open: boolean; onClose: () => void }> = ({
   open,
   onClose,
 }) => {
-  const { ledgerSummary } = useColabDeck();
+  const { ledgerSummary, activeAccount, runtimes, refreshCcu, refreshingCcu } = useColabDeck();
   const [sessions, setSessions] = useState<UsageSession[]>([]);
+
+  useEffect(() => {
+    if (open && activeAccount?.id) void refreshCcu(false);
+  }, [open, activeAccount?.id, refreshCcu]);
 
   useEffect(() => {
     if (!open) return;
@@ -26,13 +31,9 @@ export const LedgerModal: React.FC<{ open: boolean; onClose: () => void }> = ({
       .listSessions(200)
       .then((res) => setSessions(res.sessions))
       .catch(() => undefined);
-  }, [open, ledgerSummary]);
+  }, [open, runtimes]);
 
   if (!open) return null;
-
-  const pct = ledgerSummary
-    ? Math.min(100, (ledgerSummary.totalConsumedCcu / ledgerSummary.monthlyQuotaTargetCcu) * 100)
-    : 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs">
@@ -43,7 +44,7 @@ export const LedgerModal: React.FC<{ open: boolean; onClose: () => void }> = ({
             <div>
               <div className="text-base font-semibold text-slate-900">算力消耗账单统计</div>
               <div className="text-[13px] text-slate-600">
-                记录 GPU 会话起止、CCU 消耗与卡型统计（对齐月度 200 CU 参考线）
+                余额来自当前 Colab 账号，消耗统计汇总本机所有账号
               </div>
             </div>
           </div>
@@ -76,34 +77,46 @@ export const LedgerModal: React.FC<{ open: boolean; onClose: () => void }> = ({
         <div className="flex-1 space-y-4 overflow-y-auto bg-[#f8fafc] p-4 text-sm">
           {/* KPI Summary */}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <div className="rounded-md border border-slate-200 bg-white p-3.5 md:col-span-2">
+            <div className="rounded-md border border-slate-200 bg-white p-3.5">
               <div className="flex items-center justify-between text-[13px] text-slate-600">
-                <span>{ledgerSummary?.month ?? '本月'} CCU 消耗进度</span>
-                <span className="font-mono font-semibold text-slate-900">
-                  {ledgerSummary?.totalConsumedCcu ?? 0} / {ledgerSummary?.monthlyQuotaTargetCcu ?? 200} CU
-                </span>
+                <span>当前账号余额</span>
+                <button
+                  type="button"
+                  disabled={!activeAccount || refreshingCcu}
+                  onClick={() => void refreshCcu()}
+                  className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingCcu ? 'animate-spin' : ''}`} />
+                  {refreshingCcu ? '刷新中' : '刷新'}
+                </button>
               </div>
-              <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
-                <div
-                  className={`h-full transition-all ${pct > 85 ? 'bg-rose-500' : 'bg-blue-600'}`}
-                  style={{ width: `${pct}%` }}
-                />
+              <div className={`mt-1.5 font-mono text-2xl font-bold ${activeAccount?.ccuRefreshError ? 'text-amber-700' : 'text-emerald-700'}`}>
+                {formatBalance(activeAccount)}
               </div>
-              <div className="mt-1.5 flex justify-between text-[13px] text-slate-600">
-                <span>已用 {pct.toFixed(1)}%</span>
-                <span>剩余参考额度 {ledgerSummary?.remainingQuotaCcu ?? 200} CU</span>
+              <div className="mt-1 truncate text-xs text-slate-500" title={activeAccount?.email}>{activeAccount?.email}</div>
+              <div className={`mt-1 text-xs ${activeAccount?.ccuRefreshError ? 'text-amber-700' : 'text-slate-500'}`}>
+                {balanceStatus(activeAccount)}
               </div>
             </div>
 
             <div className="rounded-md border border-slate-200 bg-white p-3.5">
+              <div className="text-[13px] text-slate-600">{ledgerSummary?.month ?? '本月'} 本机消耗</div>
+              <div className="mt-1.5 font-mono text-2xl font-bold text-slate-900">
+                {ledgerSummary?.totalConsumedCcu.toFixed(2) ?? '--'} CU
+              </div>
+              <div className="mt-1 text-xs text-slate-500">含运行中会话的预估用量</div>
+            </div>
+
+            <div className="rounded-md border border-slate-200 bg-white p-3.5">
               <div className="flex items-center justify-between text-[13px] text-slate-600">
-                <span>当前活跃燃耗</span>
+                <span>当前总消耗速率</span>
                 <Flame className="h-4 w-4 text-amber-600" />
               </div>
               <div className="mt-1.5 font-mono text-2xl font-bold text-slate-900">
-                {ledgerSummary?.activeBurnRateHourly ?? 0}{' '}
+                {ledgerSummary?.activeBurnRateHourly ?? '--'}{' '}
                 <span className="text-sm font-normal text-slate-600">CU/hr</span>
               </div>
+              <div className="mt-1 text-xs text-slate-500">缺少实时速率时按卡型估算</div>
             </div>
           </div>
 

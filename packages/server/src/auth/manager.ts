@@ -22,6 +22,7 @@ export class AccountManager {
   private readonly db: ColabDeckDb;
   private readonly activeLogins = new Map<string, OAuthLoginStatus & { handle: OAuthFlowHandle }>();
   private readonly refreshInFlight = new Map<string, Promise<string>>();
+  private readonly ccuErrors = new Map<string, string>();
   private readonly refreshTokensFn: typeof refreshGoogleToken;
   private onAccountsChanged?: () => void;
 
@@ -41,8 +42,24 @@ export class AccountManager {
     this.onAccountsChanged = cb;
   }
 
+  private withCcuStatus(account: AccountSummary, intervalSec: number): AccountSummary {
+    const error = this.ccuErrors.get(account.id);
+    if (account.status === 'reauth_required') {
+      account.ccuRefreshError = '需要重新登录';
+    } else if (error) {
+      account.ccuRefreshError = error;
+    } else if (account.ccu) {
+      const age = Date.now() - Date.parse(account.ccu.fetchedAt);
+      if (!Number.isFinite(age) || age > intervalSec * 2000 + 10_000) {
+        account.ccuRefreshError = '余额已过期';
+      }
+    }
+    return account;
+  }
+
   listAccounts(): AccountSummary[] {
-    return this.db.listAccountRows().map((row) => this.db.rowToAccountSummary(row));
+    const intervalSec = this.db.getCcuPollIntervalSec();
+    return this.db.listAccountRows().map((row) => this.withCcuStatus(this.db.rowToAccountSummary(row), intervalSec));
   }
 
   getActiveAccount(): AccountSummary | null {
@@ -52,7 +69,7 @@ export class AccountManager {
 
   getAccount(accountId: string): AccountSummary | null {
     const row = this.db.getAccountRow(accountId);
-    return row ? this.db.rowToAccountSummary(row) : null;
+    return row ? this.withCcuStatus(this.db.rowToAccountSummary(row), this.db.getCcuPollIntervalSec()) : null;
   }
 
   setActiveAccount(accountId: string): AccountSummary[] {
@@ -64,13 +81,19 @@ export class AccountManager {
 
   removeAccount(accountId: string): AccountSummary[] {
     this.db.deleteAccount(accountId);
+    this.ccuErrors.delete(accountId);
     const list = this.listAccounts();
     this.onAccountsChanged?.();
     return list;
   }
 
+  markCcuRefreshFailed(accountId: string): void {
+    this.ccuErrors.set(accountId, '余额刷新失败');
+  }
+
   updateAccountCcu(accountId: string, ccu: CcuInfo): AccountSummary {
     this.db.updateAccountCcu(accountId, ccu);
+    this.ccuErrors.delete(accountId);
     const row = this.db.getAccountRow(accountId)!;
     return this.db.rowToAccountSummary(row);
   }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  type AccountSummary,
   type LedgerSummary,
   REFERENCE_CCU_RATES,
   type RuntimeInstance,
@@ -11,16 +12,19 @@ import type { EventBus } from './event-bus.js';
 export class LedgerService {
   private readonly db: ColabDeckDb;
   private readonly eventBus: EventBus;
-  private readonly monthlyQuotaTargetCcu: number;
+  private readonly getAccounts: () => AccountSummary[];
+  private readonly getRuntimes: () => RuntimeInstance[];
 
   constructor(deps: {
     db: ColabDeckDb;
     eventBus: EventBus;
-    monthlyQuotaTargetCcu?: number;
+    getAccounts: () => AccountSummary[];
+    getRuntimes: () => RuntimeInstance[];
   }) {
     this.db = deps.db;
     this.eventBus = deps.eventBus;
-    this.monthlyQuotaTargetCcu = deps.monthlyQuotaTargetCcu ?? 200;
+    this.getAccounts = deps.getAccounts;
+    this.getRuntimes = deps.getRuntimes;
   }
 
   startSession(params: {
@@ -83,7 +87,7 @@ export class LedgerService {
     return this.db.listUsageSessions(limit);
   }
 
-  getSummary(month?: string, activeBurnRateHourly = 0): LedgerSummary {
+  getSummary(month?: string): LedgerSummary {
     const targetMonth = month || new Date().toISOString().slice(0, 7);
     const sessions = this.db.listUsageSessions(1000);
     const inMonth = sessions.filter((s) => s.startedAt.startsWith(targetMonth));
@@ -119,12 +123,28 @@ export class LedgerService {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([date, stats]) => ({ date, ccu: stats.ccu, hours: stats.hours }));
 
-    const roundedTotal = Number(totalConsumedCcu.toFixed(2));
+    // Colab credits can roll over, expire or be topped up independently of
+    // this machine's session history. Always use the selected account's reading.
+    const accounts = this.getAccounts();
+    const active = accounts.find((account) => account.isActive) ?? accounts[0];
+    const balance = active?.ccuRefreshError ? null : active?.ccu;
+    const rates = new Map<string, number>();
+    for (const rt of this.getRuntimes()) {
+      rates.set(rt.accountId, (rates.get(rt.accountId) ?? 0) + REFERENCE_CCU_RATES[rt.accelerator]);
+    }
+    for (const account of accounts) {
+      const ccu = account.ccu;
+      if (!account.ccuRefreshError && ccu && ccu.consumptionRateHourly > 0) {
+        rates.set(account.id, ccu.consumptionRateHourly);
+      }
+    }
+    const activeBurnRateHourly = Array.from(rates.values()).reduce((sum, rate) => sum + rate, 0);
     return {
       month: targetMonth,
-      monthlyQuotaTargetCcu: this.monthlyQuotaTargetCcu,
-      totalConsumedCcu: roundedTotal,
-      remainingQuotaCcu: Number(Math.max(0, this.monthlyQuotaTargetCcu - roundedTotal).toFixed(2)),
+      totalConsumedCcu: Number(totalConsumedCcu.toFixed(2)),
+      remainingQuotaCcu: balance?.paidComputeUnitsBalance ?? null,
+      balanceAccountId: active?.id ?? null,
+      balanceFetchedAt: balance?.fetchedAt ?? null,
       activeBurnRateHourly: Number(activeBurnRateHourly.toFixed(2)),
       byAccelerator,
       dailySeries,

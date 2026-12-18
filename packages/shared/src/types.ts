@@ -35,6 +35,8 @@ export interface AccountSummary {
   statusMessage?: string | null;
   isActive: boolean;
   ccu: CcuInfo | null;
+  /** When set, ccu is the last successful reading only. */
+  ccuRefreshError?: string;
   updatedAt: string;
 }
 
@@ -221,9 +223,11 @@ export interface UsageSession {
 
 export interface LedgerSummary {
   month: string;
-  monthlyQuotaTargetCcu: number;
+  /** Local usage across accounts. The remaining balance belongs to the active account. */
   totalConsumedCcu: number;
-  remainingQuotaCcu: number;
+  remainingQuotaCcu: number | null;
+  balanceAccountId: string | null;
+  balanceFetchedAt: string | null;
   activeBurnRateHourly: number;
   byAccelerator: Record<string, { hours: number; ccu: number; sessions: number }>;
   dailySeries: Array<{ date: string; ccu: number; hours: number }>;

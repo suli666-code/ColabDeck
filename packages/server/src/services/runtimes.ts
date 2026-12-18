@@ -420,9 +420,12 @@ export class RuntimeService {
 
             this.managedRuntimes.set(instance.id, instance);
             this.refresher.schedule(instance.id, instance.tokenExpiresAt);
+            // A long allocation or an earlier failed refresh can leave the
+            // original account snapshot too old to measure this session.
+            const billingAccount = this.accounts.getAccount(account.id);
             this.ledger.startSession({
               runtime: instance,
-              startCcu: account.ccu?.paidComputeUnitsBalance ?? 0,
+              startCcu: billingAccount?.ccuRefreshError ? 0 : billingAccount?.ccu?.paidComputeUnitsBalance ?? 0,
             });
             if (this.backgroundEnabled) {
               // Start Drive auto-mount synchronously BEFORE emitting runtimes.updated so it

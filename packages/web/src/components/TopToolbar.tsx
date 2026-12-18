@@ -21,6 +21,7 @@ import {
 import React, { useState } from 'react';
 import { api } from '../api/client';
 import { useColabDeck } from '../api/ColabDeckContext';
+import { balanceStatus, formatBalance } from './ccu';
 
 export const TopToolbar: React.FC<{
   showSidebar: boolean;
@@ -54,6 +55,7 @@ export const TopToolbar: React.FC<{
     codexStatus,
     setCodexStatus,
     refreshAll,
+    refreshCcu,
     pushToast,
   } = useColabDeck();
 
@@ -126,7 +128,7 @@ export const TopToolbar: React.FC<{
   const handleRefreshAll = async () => {
     setBusyKey('refresh');
     try {
-      await api.refreshAllCcu().catch(() => undefined);
+      await refreshCcu();
       await refreshAll();
     } finally {
       setBusyKey(null);
@@ -205,10 +207,13 @@ export const TopToolbar: React.FC<{
             <span className="rounded bg-blue-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-blue-800">
               {activeAccount?.ccu?.subscriptionTier ?? 'NONE'}
             </span>
-            <span className="font-mono font-semibold text-emerald-700">
-              {activeAccount?.ccu ? `${activeAccount.ccu.paidComputeUnitsBalance.toFixed(1)} CU` : '--'}
+            <span
+              title={balanceStatus(activeAccount)}
+              className={`font-mono font-semibold ${activeAccount?.ccuRefreshError ? 'text-amber-700' : 'text-emerald-700'}`}
+            >
+              {formatBalance(activeAccount)}
             </span>
-            {activeAccount?.ccu && activeAccount.ccu.consumptionRateHourly > 0 && (
+            {activeAccount?.ccu && !activeAccount.ccuRefreshError && activeAccount.ccu.consumptionRateHourly > 0 && (
               <span className="font-mono font-semibold text-amber-700">
                 -{activeAccount.ccu.consumptionRateHourly}/h
               </span>

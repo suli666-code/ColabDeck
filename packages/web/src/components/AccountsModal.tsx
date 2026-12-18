@@ -14,6 +14,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { useColabDeck } from '../api/ColabDeckContext';
+import { balanceStatus, formatBalance } from './ccu';
 
 export const AccountsModal: React.FC<{
   open: boolean;
@@ -21,7 +22,7 @@ export const AccountsModal: React.FC<{
   initialDriveTargetAccountId?: string | null;
   onConsumeDriveTarget?: () => void;
 }> = ({ open, onClose, initialDriveTargetAccountId, onConsumeDriveTarget }) => {
-  const { accounts, driveCredentials, settings, refreshAll, pushToast } = useColabDeck();
+  const { accounts, driveCredentials, settings, refreshAll, refreshCcu, refreshingCcu, pushToast } = useColabDeck();
   const [busy, setBusy] = useState(false);
 
   const [driveTab, setDriveTab] = useState<'rclone' | 'oauth'>('oauth');
@@ -103,18 +104,6 @@ export const AccountsModal: React.FC<{
     } catch (err) {
       setBusy(false);
       pushToast('error', err instanceof Error ? err.message : '启动登录失败');
-    }
-  };
-
-  const handleRefreshCcu = async () => {
-    setBusy(true);
-    try {
-      await api.refreshAllCcu();
-      pushToast('info', '已刷新所有账号 CCU 状态');
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : '刷新失败');
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -252,12 +241,12 @@ export const AccountsModal: React.FC<{
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={busy}
-              onClick={() => void handleRefreshCcu()}
+              disabled={busy || refreshingCcu}
+              onClick={() => void refreshCcu()}
               className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-[13px] font-medium text-slate-800 hover:border-blue-500"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
-              刷新 CCU
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshingCcu ? 'animate-spin' : ''}`} />
+              刷新 CU
             </button>
             <button
               type="button"
@@ -445,21 +434,22 @@ export const AccountsModal: React.FC<{
 
                   <div className="mt-3 grid grid-cols-4 gap-2 rounded border border-slate-200 bg-slate-50 p-3 text-[13px]">
                     <div>
-                      <div className="text-slate-600">CCU 余额</div>
-                      <div className="font-mono text-base font-bold text-emerald-700">
-                        {ccu ? ccu.paidComputeUnitsBalance.toFixed(1) : '--'}
+                      <div className="text-slate-600">账号余额</div>
+                      <div className={`font-mono text-base font-bold ${acct.ccuRefreshError ? 'text-amber-700' : 'text-emerald-700'}`}>
+                        {formatBalance(acct)}
                       </div>
                     </div>
                     <div>
                       <div className="text-slate-600">消耗速率</div>
                       <div className="font-mono font-medium text-slate-900">
-                        {ccu ? `${ccu.consumptionRateHourly} /hr` : '--'}
+                        {ccu && !acct.ccuRefreshError ? `${ccu.consumptionRateHourly} CU/hr` : '--'}
                       </div>
                     </div>
                     <div>
                       <div className="text-slate-600">预计续航</div>
                       <div className="font-mono font-medium text-slate-900">
-                        {ccu?.estimatedHoursRemaining ? `${ccu.estimatedHoursRemaining}h` : '待机'}
+                        {!ccu || acct.ccuRefreshError ? '--' : ccu.consumptionRateHourly > 0
+                          ? `${ccu.estimatedHoursRemaining ?? 0}h` : '待机'}
                       </div>
                     </div>
                     <div>
@@ -467,6 +457,9 @@ export const AccountsModal: React.FC<{
                       <div className="truncate font-mono font-medium text-slate-900">
                         {(ccu?.eligibleAccelerators ?? ['T4', 'CPU']).join(', ')}
                       </div>
+                    </div>
+                    <div className={`col-span-4 text-xs ${acct.ccuRefreshError ? 'text-amber-700' : 'text-slate-500'}`}>
+                      {balanceStatus(acct)}
                     </div>
                   </div>
                 </div>

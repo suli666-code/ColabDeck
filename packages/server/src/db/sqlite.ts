@@ -324,6 +324,10 @@ export class ColabDeckDb {
     };
   }
 
+  getCcuPollIntervalSec(): number {
+    return this.getPersistedSettingsPayload().ccuPollIntervalSec;
+  }
+
   getSettings(): AppSettings {
     const payload = this.getPersistedSettingsPayload();
     const secrets = this.getOAuthSecrets();

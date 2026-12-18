@@ -56,6 +56,8 @@ interface ColabDeckContextValue {
   setCodexStatus: (status: CodexIntegrationStatus | null) => void;
   driveCredentials: DriveCredentialSummary[];
   refreshAll: () => Promise<void>;
+  refreshCcu: (notify?: boolean) => Promise<void>;
+  refreshingCcu: boolean;
 }
 
 const ColabDeckContext = createContext<ColabDeckContextValue | null>(null);
@@ -63,6 +65,7 @@ const ColabDeckContext = createContext<ColabDeckContextValue | null>(null);
 export const ColabDeckProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [wsConnected, setWsConnected] = useState(false);
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
+  const [refreshingCcu, setRefreshingCcu] = useState(false);
   const [runtimes, setRuntimes] = useState<RuntimeInstance[]>([]);
   const [selectedRuntimeId, setSelectedRuntimeId] = useState<string | null>(null);
   const [telemetryByRuntime, setTelemetryByRuntime] = useState<Record<string, TelemetrySnapshot[]>>({});
@@ -102,6 +105,26 @@ export const ColabDeckProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       prev.filter((t) => t.status !== 'completed' && t.status !== 'failed' && t.status !== 'cancelled'),
     );
   }, []);
+
+  const refreshCcu = useCallback(async (notify = true) => {
+    setRefreshingCcu(true);
+    try {
+      const res = await api.refreshAllCcu();
+      setAccounts(res.accounts);
+      const sum = await api.getLedgerSummary();
+      setLedgerSummary(sum.summary);
+      const failed = res.accounts.filter((a) => a.ccuRefreshError || !a.ccu);
+      if (notify && failed.length) {
+        pushToast('warning', `${failed.length} 个账号未能更新 CU 余额，请查看账号管理`);
+      } else if (notify && res.accounts.length) {
+        pushToast('success', 'CU 余额已刷新');
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : '账单刷新失败');
+    } finally {
+      setRefreshingCcu(false);
+    }
+  }, [pushToast]);
 
   const refreshAll = useCallback(async () => {
     const [accts, rts, sum, cfg, tr, codex, driveCreds] = await Promise.all([
@@ -367,6 +390,8 @@ export const ColabDeckProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setCodexStatus,
         driveCredentials,
         refreshAll,
+        refreshCcu,
+        refreshingCcu,
       }}
     >
       {children}

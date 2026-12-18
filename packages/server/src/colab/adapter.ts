@@ -257,7 +257,20 @@ export class LiveColabAdapter implements ColabBackendAdapter {
 
   async getUserInfo(accountId: string, activeAccelerators: AcceleratorModel[]): Promise<CcuInfo> {
     const token = await this.accounts.getValidAccessToken(accountId);
-    return this.v1.getUserInfo(token, activeAccelerators);
+    const [usage, tier] = await Promise.allSettled([
+      this.v1.getSessionUsage(token, activeAccelerators),
+      this.v2.getSubscriptionTier(token),
+    ]);
+    if (usage.status === 'rejected') {
+      // Some clients only have access to the legacy endpoint.
+      return this.v1.getUserInfo(token, activeAccelerators);
+    }
+    return {
+      ...usage.value,
+      subscriptionTier: tier.status === 'fulfilled'
+        ? tier.value
+        : this.accounts.getAccount(accountId)?.ccu?.subscriptionTier ?? 'NONE',
+    };
   }
 
   async listRuntimeSpecs(accountId: string): Promise<RuntimeSpecInfo[]> {

@@ -68,7 +68,7 @@ export class TrainingMonitorService {
   private getAccountBalance(accountId: string | undefined): number | null {
     if (!accountId) return null;
     const acc = this.accounts.getAccount(accountId);
-    return acc?.ccu?.paidComputeUnitsBalance ?? null;
+    return acc?.ccuRefreshError ? null : acc?.ccu?.paidComputeUnitsBalance ?? null;
   }
 
   private matchPatterns(
