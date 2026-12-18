@@ -116,7 +116,7 @@ Google 的正式品牌配置要求与上述简化填写方案不同：External �
 
 1. 准备自己能管理的域名和网站托管服务。
 2. 发布应用首页，例如 `https://你的域名/colabdeck/`，写明这是本地运行的 ColabDeck 配置，介绍算力管理、Drive 挂载功能，并链接隐私政策和条款。
-3. 发布实际的隐私政策，例如 `https://你的域名/colabdeck/privacy`。描述本地加密保存凭据、与 Google API 通信，以及自动挂载时会把 Drive 凭据交给远端实例上的 rclone 使用；不要声明「凭据始终不离开本机」。
+3. 发布实际的隐私政策，例如 `https://你的域名/colabdeck/privacy`。说明 ColabDeck 在本机加密保存凭据，与 Google API 通信，并在自动挂载时将 Drive 凭据交给远端实例上的挂载程序。
 4. 发布服务条款页面，例如 `https://你的域名/colabdeck/terms`。内容应与自己的实际使用或分发方式一致。
 5. 用未登录的浏览器检查三个地址都能公开访问，不需要登录。
 6. 在 [Google Search Console](https://search.google.com/search-console) 添加该网域资源，按提示在域名服务商添加 DNS 验证记录，回 Search Console 完成所有权验证。
@@ -191,11 +191,11 @@ Colab 和 Drive 可以使用同一组自建 Desktop 客户端，但在 ColabDeck
 
 **Colab 授权与 Drive 授权是两份凭据。只重新登录 Colab，不能替换 Drive 的测试期令牌。**
 
-1. 在同一账号管理弹窗中，向下找到 **Google Drive 自动挂载配置（rclone FUSE）**。
+1. 在同一账号管理弹窗中，向下找到 **Google Drive 自动挂载配置**。
 2. 选择 **绑定范围**：
    - **全局通用主云盘**：让没有单独配置的 Colab 账号复用这份 Drive。
    - **仅绑定账号**：只供选中的 Colab 账号使用；需要作为兜底时再勾选 **同时设为全局默认兜底**。
-3. 切换到 **GCP Drive OAuth 一键授权** 标签。
+3. 选择 **Drive OAuth 授权（推荐）** 标签。
 4. 首次配置时填写 Client ID 和 Secret；与 Colab 使用同一客户端时，也需要在这里保存一次。界面已显示 Drive 客户端已保存时，可将两个框都留空沿用。
 5. 点 **浏览器一键授权 Drive**。
 6. 在浏览器中选择真正要挂载云盘的 Google 账号；它可以与提供算力的账号不同。
@@ -203,7 +203,9 @@ Colab 和 Drive 可以使用同一组自建 Desktop 客户端，但在 ColabDeck
 8. 授权成功后回到 ColabDeck，确认列表出现凭据且状态为 **可用**。需要全局复用时检查 **全局默认兜底** 标记。
 9. 原来就配置过的，在正式版发布后仍按上述步骤再授权一次；保留原绑定范围，避免意外换成别人的云盘。
 
-配置完成后，匹配账号专属凭据优先，否则使用全局默认凭据。专属客户端使用所在 Google Cloud 项目的配额，仍受 Google 的项目和用户配额限制，不是无限配额或更高速度保证。
+配置完成后，ColabDeck 优先使用账号专属凭据，缺少专属凭据时使用全局默认凭据。专属客户端仍受 Google 的项目和用户配额限制。
+
+个人云盘的 Drive OAuth 授权使用 [google-drive-ocamlfuse](https://github.com/astrada/google-drive-ocamlfuse) 自动挂载。已有有效授权可直接复用。新实例会下载并校验挂载程序，按需安装 FUSE 依赖。挂载期间，远端实例需要使用 Drive 凭据，包括刷新令牌。只在可信实例中运行可信代码。
 
 ## 7. 检查长期令牌和自动挂载
 
@@ -261,7 +263,7 @@ Invoke-RestMethod 'http://127.0.0.1:3845/api/runtimes/specs'
 4. 确认挂载点存在，能看到正确云盘的文件；默认工作区链接应指向 `/content/drive/MyDrive/ColabDeck/workspace`。
 5. 测试结束后释放刚创建的测试实例。保留你正在训练的其他实例。
 
-access token 到期后，ColabDeck 会在需要时用 refresh token 换取新 token；远端 rclone 也支持续期。若刷新令牌被撤销，仍需重新授权。Google 列出了长期未使用、撤权、令牌数量等失效原因。[刷新令牌说明](https://developers.google.com/identity/protocols/oauth2#expiration)
+access token 到期后，ColabDeck 会在需要时用 refresh token 换取新 token。若刷新令牌被撤销，仍需重新授权。Google 列出了长期未使用、撤权、令牌数量等失效原因。[刷新令牌说明](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 ## 8. 常见错误与恢复
 
@@ -277,7 +279,8 @@ access token 到期后，ColabDeck 会在需要时用 refresh token 换取新 to
 | `redirect_uri_mismatch` | 检查是否误建成 Web 客户端，按第 3 节创建 Desktop 类型 |
 | `403 access_denied` | Testing 时添加测试用户；同时检查授权是否被拒绝、组织策略或账号保护限制 |
 | `client_user_mismatch` | Personal 客户端只能由创建者账号授权；多账号使用需要独立的 External 项目 |
-| 新实例仍出现 Drive 手动授权 | 检查是否保存并匹配到有效凭据，是否配置了全局默认，以及 rclone/FUSE 挂载的具体错误 |
+| 新实例仍出现 Drive 手动授权 | 检查是否匹配到有效凭据，以及挂载程序下载、FUSE 依赖安装和工作区检查的结果 |
+| 实例在挂载后很快消失 | 查看监控面板的挂载方式。若显示 `rclone`，可在账号管理中改用 Drive OAuth，确认新实例显示 `ocamlfuse`。[查看断连排查记录](./runtime-disconnect-diagnosis.md) |
 | Drive 指向了不对的云盘 | 核对浏览器授权的 Drive 邮箱、账号专属绑定和全局默认，再以正确账号重新授权 |
 | 不返回 refresh token | 先重新发起授权；仍失败时到 [Google 账号第三方连接](https://myaccount.google.com/connections) 移除对应应用后重新授权。撤权可能同时影响该应用的 Colab 和 Drive，请准备重做两份授权 |
 
@@ -313,6 +316,6 @@ COLAB_MOCK=0
 
 已经有可用 `rclone.conf` 或 Token JSON 的，在 Drive 配置区选 **导入 rclone.conf / Token**，粘贴内容，选择绑定范围并保存。需要自建客户端的 Token JSON 时，同时提供其匹配的 Client ID 和 Secret。不能给旧 token 随意换上另一套客户端。
 
-导入只是另一种保存凭据的方式，不能消除签发项目的 Testing 期限。推荐优先完成本教程的正式版配置和一次性 Drive OAuth 授权。
+导入的凭据仍由 rclone 挂载，以保留自定义根目录和共享云盘设置。导入无法延长签发项目的 Testing 期限。推荐优先完成正式版配置和一次性 Drive OAuth 授权。
 
 不要将 `.env`、OAuth 下载 JSON、rclone 配置、数据库或 `master.key` 上传到 GitHub。迁移本地数据时应妥善保护数据库与主密钥；只拷贝数据库可能无法解密。

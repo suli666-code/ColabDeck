@@ -277,8 +277,8 @@ export const ColabDeckProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     : '';
                 pushToast(
                   'success',
-                  event.method === 'rclone'
-                    ? `Google Drive 已自动挂载（rclone${timingLabel}），/content/workspace 已就绪`
+                  event.method === 'rclone' || event.method === 'ocamlfuse'
+                    ? `Google Drive 已自动挂载（${event.method}${timingLabel}），/content/workspace 已就绪`
                     : 'Google Drive 与 /content/workspace 工作区已就绪',
                 );
               } else if (event.status === 'cancelled') {

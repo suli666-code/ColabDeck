@@ -646,7 +646,7 @@ export class MockColabAdapter implements ColabBackendAdapter {
           state.driveMounted = true;
           this.migrateWorkspaceToDrive(state);
           this.db.updateRuntimeDriveMounted(runtimeId, true);
-          callbacks.onMounted('rclone');
+          callbacks.onMounted(resolved.summary.source === 'oauth' ? 'ocamlfuse' : 'rclone');
           return 'mounted';
         }
       } catch (err) {

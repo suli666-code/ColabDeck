@@ -43,6 +43,8 @@ export class RuntimeService {
   private readonly queueControllers = new Map<string, { cancelled: boolean }>();
   private recentPreempted: PreemptedRuntimeNotice[] = [];
   private backgroundEnabled = false;
+  private readonly missingRuntimes = new Map<string, { firstSeen: number; lastSeen: number; count: number }>();
+  private readonly verificationInFlight = new Map<string, Promise<void>>();
 
   private onBeforeDisconnectHook?: (runtimeId: string) => Promise<void>;
   private onTokenRefreshedHook?: (runtimeId: string) => Promise<void>;
@@ -69,9 +71,9 @@ export class RuntimeService {
           const updated = await this.refreshRuntimeConnection(runtimeId);
           return { tokenExpiresAt: updated.tokenExpiresAt };
         } catch (err) {
-          if (err instanceof ColabApiError && (err.code === 'RUNTIME_NOT_FOUND' || err.code === 'REAUTH_REQUIRED')) {
-            await this.handleRuntimePreempted(runtimeId);
-            return null;
+          if (err instanceof ColabApiError && err.code === 'RUNTIME_NOT_FOUND') {
+            await this.verifyRuntimePresence(runtimeId);
+            if (!this.getRuntime(runtimeId)) return null;
           }
           throw err;
         }
@@ -138,6 +140,7 @@ export class RuntimeService {
   }
 
   stop(): void {
+    this.setBackgroundEnabled(false);
     this.refresher.cancelAll();
     for (const ctrl of this.queueControllers.values()) {
       ctrl.cancelled = true;
@@ -216,6 +219,9 @@ export class RuntimeService {
       : this.accounts.listAccounts().filter((a) => a.status !== 'reauth_required');
 
     const adapter = this.getAdapter();
+    // Only reconcile instances that existed when this request began. A stale list
+    // response must not remove an instance allocated while it was in flight.
+    const knownRuntimes = new Set(this.getAllRuntimes().map((rt) => rt.id));
     let changed = false;
     const newlyDiscoveredExternal: RuntimeInstance[] = [];
 
@@ -239,12 +245,13 @@ export class RuntimeService {
       const remoteByEndpoint = new Map(remote.map((r) => [r.endpoint, r]));
 
       for (const [id, managed] of Array.from(this.managedRuntimes.entries())) {
-        if (managed.accountId !== account.id) continue;
+        if (managed.accountId !== account.id || !knownRuntimes.has(id)) continue;
         const matched = remoteById.get(id) ?? remoteByEndpoint.get(managed.endpoint);
         if (!matched) {
-          await this.handleRuntimePreempted(id);
-          changed = true;
+          await this.verifyRuntimePresence(id);
+          changed ||= !this.managedRuntimes.has(id);
         } else {
+          this.missingRuntimes.delete(id);
           if (matched.proxyToken) {
             this.db.updateRuntimeProxyToken(id, matched.proxyToken, matched.tokenExpiresAt);
           }
@@ -254,9 +261,11 @@ export class RuntimeService {
       }
 
       for (const [extId, ext] of Array.from(this.externalRuntimes.entries())) {
-        if (ext.accountId === account.id && !remoteById.has(extId) && !remoteByEndpoint.has(ext.endpoint)) {
-          await this.handleRuntimePreempted(extId);
-          changed = true;
+        if (knownRuntimes.has(extId) && ext.accountId === account.id && !remoteById.has(extId) && !remoteByEndpoint.has(ext.endpoint)) {
+          await this.verifyRuntimePresence(extId);
+          changed ||= !this.externalRuntimes.has(extId);
+        } else if (ext.accountId === account.id) {
+          this.missingRuntimes.delete(extId);
         }
       }
 
@@ -482,6 +491,10 @@ export class RuntimeService {
 
     const adapter = this.getAdapter();
     const refreshed = await adapter.refreshRuntimeConnection(existing.accountId, runtimeId);
+    if (this.getRuntime(runtimeId) === null) {
+      throw new ColabApiError('RUNTIME_NOT_FOUND', `Runtime ${runtimeId} was disconnected during refresh`, 404);
+    }
+    this.missingRuntimes.delete(runtimeId);
     if (managed) {
       this.db.updateRuntimeProxyToken(runtimeId, refreshed.proxyToken, refreshed.tokenExpiresAt);
     } else if (external && refreshed.proxyToken) {
@@ -498,6 +511,50 @@ export class RuntimeService {
     return this.getRuntime(runtimeId)!;
   }
 
+  // A proxy 404, an omitted list entry, or an expired OAuth token is not proof
+  // of preemption. Require repeated control-plane NOT_FOUND responses over time.
+  async verifyRuntimePresence(runtimeId: string): Promise<void> {
+    const pending = this.verificationInFlight.get(runtimeId);
+    if (pending) return pending;
+    const target = this.getRuntime(runtimeId);
+    if (!target || target.status === 'releasing' || target.status === 'terminated') return;
+    const verification = (async () => {
+      try {
+        // Only this control-plane request can provide NOT_FOUND evidence.
+        // A failing proxy/kernel refresh hook must never count as such evidence.
+        await this.getAdapter().refreshRuntimeConnection(target.accountId, runtimeId);
+        this.missingRuntimes.delete(runtimeId);
+      } catch (err) {
+        if (!this.getRuntime(runtimeId) || this.getRuntime(runtimeId)?.status === 'releasing') return;
+        if (!(err instanceof ColabApiError) || err.code !== 'RUNTIME_NOT_FOUND') {
+          // Failed authorization and network failures provide no evidence of removal.
+          this.missingRuntimes.delete(runtimeId);
+          return;
+        }
+        const now = Date.now();
+        if (now - Date.parse(target.createdAt) < 90_000) return;
+        const previous = this.missingRuntimes.get(runtimeId);
+        if (previous && now - previous.lastSeen < 15_000) return;
+        const missing = {
+          firstSeen: previous?.firstSeen ?? now,
+          lastSeen: now,
+          count: (previous?.count ?? 0) + 1,
+        };
+        this.missingRuntimes.set(runtimeId, missing);
+        console.warn(`[ColabDeck][RuntimePresence] runtime=${runtimeId} controlPlane=NOT_FOUND confirmations=${missing.count}`);
+        if (missing.count >= 3 && now - missing.firstSeen >= 30_000) {
+          await this.handleRuntimePreempted(runtimeId, 'Colab 实例管理接口持续返回不存在（已多次复核；具体释放原因未知）');
+        }
+      }
+    })();
+    this.verificationInFlight.set(runtimeId, verification);
+    try {
+      await verification;
+    } finally {
+      this.verificationInFlight.delete(runtimeId);
+    }
+  }
+
   async disconnectRuntime(runtimeId: string, stopReason = 'manual_release'): Promise<void> {
     const managed = this.managedRuntimes.get(runtimeId);
     const external = this.externalRuntimes.get(runtimeId);
@@ -507,6 +564,7 @@ export class RuntimeService {
     }
 
     target.status = 'releasing';
+    this.missingRuntimes.delete(runtimeId);
     this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
 
     await this.onBeforeDisconnectHook?.(runtimeId).catch(() => undefined);
@@ -558,7 +616,9 @@ export class RuntimeService {
     const managed = this.managedRuntimes.get(runtimeId);
     const external = this.externalRuntimes.get(runtimeId);
     const target = managed ?? external;
-    if (!target) return;
+    if (!target || target.status === 'terminated') return;
+    target.status = 'terminated';
+    this.missingRuntimes.delete(runtimeId);
 
     await this.onBeforeDisconnectHook?.(runtimeId).catch(() => undefined);
     this.refresher.cancel(runtimeId);

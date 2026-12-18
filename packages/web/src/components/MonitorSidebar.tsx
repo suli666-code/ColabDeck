@@ -170,8 +170,8 @@ export const MonitorSidebar: React.FC = () => {
               >
                 <HardDrive className="h-3.5 w-3.5" />
                 {selectedRuntime.driveMounted
-                  ? selectedRuntime.driveMountMethod === 'rclone'
-                    ? '工作区已自动挂载 (rclone)'
+                  ? selectedRuntime.driveMountMethod === 'rclone' || selectedRuntime.driveMountMethod === 'ocamlfuse'
+                    ? `工作区已自动挂载 (${selectedRuntime.driveMountMethod})`
                     : '工作区已挂载 (/content/workspace)'
                   : '云盘挂载中 / 未挂载'}
               </span>

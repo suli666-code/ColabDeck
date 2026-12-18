@@ -430,7 +430,7 @@ server.registerTool(
         },
       );
       const prefix = res.runtime?.driveMounted
-        ? `已成功连接 Colab 算力实例，并完成 Google Drive 自动挂载 (${res.runtime.driveMountMethod || 'rclone'})，/content/workspace 已就绪`
+        ? `已成功连接 Colab 算力实例，并完成 Google Drive 自动挂载 (${res.runtime.driveMountMethod || 'existing'})，/content/workspace 已就绪`
         : '已成功连接 Colab 算力实例';
       return textResult(res, prefix);
     } catch (err) {
@@ -688,7 +688,7 @@ server.registerTool(
   'mount_drive',
   {
     description:
-      '为指定实例挂载 Google Drive（/content/drive）并打通持久化工作区（/content/workspace）。若账号已配置自动挂载凭据（rclone），将自动静默挂载无需人工授权；仅在未配置或降级官方流程时返回 consentUrl 并自动用系统浏览器打开。',
+      '为指定实例挂载 Google Drive（/content/drive）并接入持久化工作区（/content/workspace）。Drive OAuth 使用 ocamlfuse，导入凭据使用 rclone。需要官方授权时返回 consentUrl 并自动用系统浏览器打开。',
     inputSchema: {
       runtimeId: z.string().optional().describe('实例 ID；若仅有一个实例可省略'),
     },
@@ -714,7 +714,7 @@ server.registerTool(
           { method: 'POST', body: JSON.stringify({ url: res.consentUrl }) },
         ).catch(() => undefined);
         const fallbackNote = res.fallbackFromRclone
-          ? `自动挂载已降级为官方授权（原因：${res.fallbackReason || 'rclone 不可用'}）。`
+          ? `自动挂载已切换为官方授权（${res.fallbackReason || '自动挂载不可用'}）。`
           : '';
         return textResult(
           { ...res, runtimeId },
@@ -723,8 +723,8 @@ server.registerTool(
       }
       return textResult(
         { ...res, runtimeId },
-        res.method === 'rclone'
-          ? 'Google Drive 已通过 rclone 自动挂载，/content/workspace 已就绪'
+        res.method === 'rclone' || res.method === 'ocamlfuse'
+          ? `Google Drive 已通过 ${res.method} 自动挂载，/content/workspace 已就绪`
           : undefined,
       );
     } catch (err) {

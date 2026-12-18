@@ -108,7 +108,7 @@ export class RuntimeProxyClient {
       headers: this.headers(proxyToken),
     });
     if (!res.ok) {
-      throw new Error(`Runtime resources HTTP ${res.status}`);
+      throw new ContentsHttpError('Runtime resources', res.status, await res.text());
     }
     const bodyText = await res.text();
     const raw = parseColabJson<{

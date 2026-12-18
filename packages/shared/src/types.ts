@@ -136,7 +136,7 @@ export type DriveChannel = 'runtime_ssd' | 'runtime_drive';
 
 export type DriveCredentialSource = 'oauth' | 'rclone_import';
 
-export type DriveMountMethod = 'rclone' | 'dfs_ephemeral' | 'existing';
+export type DriveMountMethod = 'ocamlfuse' | 'rclone' | 'dfs_ephemeral' | 'existing';
 
 export interface DriveMountTimings {
   kernelMs?: number;

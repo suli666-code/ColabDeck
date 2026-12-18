@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { CudaProcessInfo, DriveMountTimings, GpuDeviceMetrics } from '@colab-deck/shared';
 import WebSocket from 'ws';
 import { ColabApiError } from './errors.js';
+import { OCAMLFUSE_SETUP_PY } from './ocamlfuse.js';
 import {
   RCLONE_FALLBACK_CONFIG_PATH,
   RCLONE_MOUNT_POINT,
@@ -34,6 +35,8 @@ interface PendingExecution {
   stdoutChunks: string[];
   stderrChunks: string[];
   hasActivity: boolean;
+  idle?: boolean;
+  reply?: { error?: string };
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
   onColabAuthRequest?: (colabMsgId: number, authType: EphemeralAuthType) => void;
@@ -118,6 +121,7 @@ export class HelperKernelSession {
   private sessionId = crypto.randomUUID();
   private helperPid: number | null = null;
   private connectPromise: Promise<void> | null = null;
+  private closed = false;
   private priorityLocks = 0;
   private pendingExecutions = new Map<string, PendingExecution>();
   private readonly handshakeTimeoutMs: number;
@@ -180,6 +184,7 @@ export class HelperKernelSession {
   }
 
   private async createKernel(): Promise<void> {
+    if (this.closed) throw new Error('Helper kernel closed');
     try {
       const sessRes = await fetch(`${this.baseUrl}/api/sessions`, {
         method: 'POST',
@@ -206,6 +211,7 @@ export class HelperKernelSession {
     let lastStatus = 500;
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (this.closed) throw new Error('Helper kernel closed');
       try {
         const res = await fetch(`${this.baseUrl}/api/kernels`, {
           method: 'POST',
@@ -247,6 +253,7 @@ export class HelperKernelSession {
   }
 
   async ensureConnected(): Promise<void> {
+    if (this.closed) throw new Error('Helper kernel closed');
     if (this.connectPromise) {
       return this.connectPromise;
     }
@@ -278,6 +285,7 @@ export class HelperKernelSession {
   }
 
   private async openChannelSocket(): Promise<void> {
+    if (this.closed) throw new Error('Helper kernel closed');
     if (!this.kernelId) {
       throw new Error('Missing kernelId');
     }
@@ -324,7 +332,12 @@ export class HelperKernelSession {
       ws.on('error', onError);
     });
 
+    if (this.closed) {
+      safeCloseWebSocket(ws, 'close');
+      throw new Error('Helper kernel closed');
+    }
     ws.on('message', (raw) => {
+      if (this.ws !== ws) return;
       try {
         const text = typeof raw === 'string' ? raw : raw.toString('utf8');
         const msg = JSON.parse(text) as JupyterMessage;
@@ -335,10 +348,10 @@ export class HelperKernelSession {
     });
 
     ws.on('close', (code, reasonBuf) => {
-      if (this.ws === ws) {
-        this.clearPingTimer();
-        this.ws = null;
-      }
+      // A previous socket can finish closing after its replacement is in use.
+      if (this.ws !== ws) return;
+      this.clearPingTimer();
+      this.ws = null;
       const reason = typeof reasonBuf === 'string' ? reasonBuf : reasonBuf?.toString('utf8') || '';
       const detail = reason ? `code=${code}, reason=${reason}` : `code=${code}`;
       for (const [, pending] of this.pendingExecutions) {
@@ -456,8 +469,10 @@ export class HelperKernelSession {
     if (!pending) return;
 
     if (msgType === 'status') {
-      if (msg.content?.execution_state === 'busy') {
-        pending.hasActivity = true;
+      pending.hasActivity = true;
+      if (msg.content?.execution_state === 'idle') {
+        pending.idle = true;
+        this.finishExecution(parentId, pending);
       }
       return;
     }
@@ -499,15 +514,27 @@ export class HelperKernelSession {
 
     if (msgType === 'execute_reply') {
       pending.hasActivity = true;
-      this.pendingExecutions.delete(parentId);
-      if (pending.timer) clearTimeout(pending.timer);
       const status = String(msg.content?.status || 'ok');
-      pending.resolve({
-        stdout: pending.stdoutChunks.join(''),
-        stderr: pending.stderrChunks.join(''),
-        error: status === 'error' ? String(msg.content?.evalue || 'Execution error') : undefined,
-      });
+      pending.reply = {
+        error: status === 'ok' ? undefined : String(msg.content?.evalue || `Execution ${status}`),
+      };
+      // Aborted requests can be discarded before the kernel ever becomes busy.
+      if (status === 'aborted' || status === 'abort') pending.idle = true;
+      this.finishExecution(parentId, pending);
     }
+  }
+
+  private finishExecution(id: string, pending: PendingExecution): void {
+    // Shell replies and IOPub output use different channels. Wait for both
+    // the reply and its matching IOPub idle, in either order, before resolving.
+    if (!pending.idle || !pending.reply) return;
+    this.pendingExecutions.delete(id);
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.resolve({
+      stdout: pending.stdoutChunks.join(''),
+      stderr: pending.stderrChunks.join(''),
+      error: pending.reply.error,
+    });
   }
 
   sendColabInputReply(colabMsgId: number, payload?: { error?: string }): void {
@@ -814,6 +841,29 @@ print(json.dumps({"ok": bool(_colabdeck_setup_workspace())}))
     } catch {
       return false;
     }
+  }
+
+  async mountOAuthDrive(ini: string): Promise<{
+    ok: boolean;
+    alreadyMounted?: boolean;
+    error?: string;
+    code?: string;
+    durationMs?: number;
+    timingsMs?: DriveMountTimings;
+  }> {
+    const marker = '__COLABDECK_OAUTH_MOUNT__:';
+    const script = `${PERSISTENT_WORKSPACE_SETUP_PY}
+${OCAMLFUSE_SETUP_PY}
+try:
+    print("${marker}" + json.dumps(_colabdeck_oauth_mount(${JSON.stringify(ini)})))
+except Exception as exc:
+    print("${marker}" + json.dumps({"ok": False, "error": "Drive 挂载失败 (" + type(exc).__name__ + ")"}))
+`;
+    const res = await this.executePython(script, { timeoutMs: 120_000 });
+    const line = res.stdout.split(/\r?\n/).find((s) => s.startsWith(marker));
+    // A traceback might contain the source line with the OAuth profile.
+    if (!line) return { ok: false, error: 'Drive 挂载未返回状态' };
+    return JSON.parse(line.slice(marker.length));
   }
 
   async mountDriveWithRclone(params: {
@@ -1328,12 +1378,17 @@ except Exception as exc:
     }
   }
 
-  async unmountRcloneDrive(timeoutMs = 8000): Promise<void> {
+  async unmountManagedDrive(timeoutMs = 8000): Promise<void> {
+    // Do not create a fresh helper just to unmount on a vanished runtime.
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
     const script = `
 import os, shutil, subprocess, time
+from pathlib import Path
 
 mount_point = ${JSON.stringify(RCLONE_MOUNT_POINT)}
 confs = (${JSON.stringify(RCLONE_REMOTE_CONFIG_PATH)}, ${JSON.stringify(RCLONE_FALLBACK_CONFIG_PATH)})
+profiles = [p for p in Path("/dev/shm").glob("colabdeck-gdfuse-*")
+            if not p.is_symlink() and (p / "mounted").is_file() and (p / "mounted").read_text() == mount_point]
 
 is_rclone_mounted = False
 try:
@@ -1349,7 +1404,7 @@ try:
 except Exception:
     pass
 
-if is_rclone_mounted:
+if is_rclone_mounted or (profiles and os.path.ismount(mount_point)):
     fuser = shutil.which("fusermount3") or shutil.which("fusermount")
     if fuser:
         subprocess.run([fuser, "-u", mount_point], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
@@ -1363,6 +1418,10 @@ if is_rclone_mounted:
             subprocess.run([fuser, "-uz", mount_point], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
         else:
             subprocess.run(["umount", "-l", mount_point], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+
+if not os.path.ismount(mount_point):
+    for profile in profiles:
+        shutil.rmtree(profile, ignore_errors=True)
 
 for p in confs:
     try:
@@ -1875,6 +1934,7 @@ finally:
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     this.clearPingTimer();
     for (const [, pending] of this.pendingExecutions) {
       if (pending.timer) clearTimeout(pending.timer);

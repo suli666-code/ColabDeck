@@ -787,8 +787,8 @@ export const FileManagerDock: React.FC<{
       if (res.status === 'mounted') {
         pushToast(
           'success',
-          res.method === 'rclone'
-            ? 'Google Drive 已通过 rclone 自动挂载到 /content/drive'
+          res.method === 'rclone' || res.method === 'ocamlfuse'
+            ? `Google Drive 已通过 ${res.method} 自动挂载到 /content/drive/MyDrive`
             : 'Google Drive 已挂载到 /content/drive',
         );
         await loadFiles();

@@ -24,7 +24,7 @@ export const AccountsModal: React.FC<{
   const { accounts, driveCredentials, settings, refreshAll, pushToast } = useColabDeck();
   const [busy, setBusy] = useState(false);
 
-  const [driveTab, setDriveTab] = useState<'rclone' | 'oauth'>('rclone');
+  const [driveTab, setDriveTab] = useState<'rclone' | 'oauth'>('oauth');
   const [targetAccountId, setTargetAccountId] = useState<string>('__global__');
   const [credLabel, setCredLabel] = useState('');
   const [setAsDefault, setSetAsDefault] = useState(true);
@@ -490,10 +490,10 @@ export const AccountsModal: React.FC<{
                 <HardDrive className="h-5 w-5 text-emerald-600" />
                 <div>
                   <h4 className="text-[15px] font-semibold text-slate-900">
-                    Google Drive 自动挂载配置 (rclone FUSE)
+                    Google Drive 自动挂载配置
                   </h4>
                   <p className="text-xs text-slate-600">
-                    一次授权后新建 Colab 实例自动挂载 /content/drive/MyDrive 并打通 /content/workspace，无需每次点击同意；失败时自动降级官方授权
+                    Drive OAuth 使用 google-drive-ocamlfuse 自动挂载 /content/drive/MyDrive，工作区位于 /content/workspace。仅在可信实例上授权。
                   </p>
                 </div>
               </div>
@@ -639,7 +639,7 @@ export const AccountsModal: React.FC<{
                   }`}
                 >
                   <KeyRound className="h-3.5 w-3.5" />
-                  GCP Drive OAuth 一键授权（独占高配额）
+                  Drive OAuth 授权（推荐）
                 </button>
               </div>
 
@@ -651,7 +651,7 @@ export const AccountsModal: React.FC<{
                       rclone authorize "drive"
                     </code>{' '}
                     完成一次浏览器授权，把输出的 JSON（含 <code className="font-mono">refresh_token</code>）或整段{' '}
-                    <code className="font-mono">rclone.conf</code> 粘贴到下方即可永久自动挂载：
+                    <code className="font-mono">rclone.conf</code> 粘贴到下方。此模式仍使用 rclone 挂载。若连接后很快断开，请改用 Drive OAuth。
                   </div>
                   <textarea
                     rows={4}

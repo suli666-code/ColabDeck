@@ -1009,6 +1009,14 @@ describe('RuntimeProxyClient.writeFileStream chunked upload', () => {
 });
 
 describe('HelperKernelSession headers & stale kernelId recovery', () => {
+  it('does not reopen a closed session when a late background task tries to execute', async () => {
+    const session = new HelperKernelSession({
+      runtimeId: 'rt-closed', baseUrl: 'http://127.0.0.1:1', proxyToken: 'proxy-test',
+    });
+    await session.close();
+    await expect(session.executePython('pass')).rejects.toThrow('Helper kernel closed');
+  });
+
   it('sends X-Colab-Client-Agent: vscode on kernel creation/WS and recovers from stale kernelId', async () => {
     const seenPostAgents: string[] = [];
     const seenWsAgents: string[] = [];
@@ -1051,6 +1059,12 @@ describe('HelperKernelSession headers & stale kernelId recovery', () => {
             content: { code?: string };
           };
           if (msg.header.msg_type === 'execute_request') {
+            // The shell can reply before the IOPub stream reaches the client.
+            ws.send(JSON.stringify({
+              header: { msg_type: 'execute_reply' },
+              parent_header: { msg_id: msg.header.msg_id },
+              content: { status: 'ok' },
+            }));
             ws.send(
               JSON.stringify({
                 header: { msg_id: crypto.randomUUID(), msg_type: 'stream' },
@@ -1061,10 +1075,10 @@ describe('HelperKernelSession headers & stale kernelId recovery', () => {
             );
             ws.send(
               JSON.stringify({
-                header: { msg_id: crypto.randomUUID(), msg_type: 'execute_reply' },
+                header: { msg_id: crypto.randomUUID(), msg_type: 'status' },
                 parent_header: { msg_id: msg.header.msg_id },
                 metadata: {},
-                content: { status: 'ok' },
+                content: { execution_state: 'idle' },
               }),
             );
           }
@@ -1173,6 +1187,11 @@ describe('HelperKernelSession headers & stale kernelId recovery', () => {
           }
           if (header.msg_type === 'input_reply') {
             seenInputReply = msg;
+            ws.send(JSON.stringify({
+              header: { msg_type: 'status' },
+              parent_header: { msg_id: (seenExecuteRequest!.header as { msg_id: string }).msg_id },
+              content: { execution_state: 'idle' },
+            }));
             ws.send(
               JSON.stringify({
                 header: { msg_id: crypto.randomUUID(), msg_type: 'execute_reply' },
@@ -1870,7 +1889,51 @@ token = {"access_token":"b","refresh_token":"r2"}
     }
   });
 
-  it('LiveColabAdapter prefers rclone when configured and falls back to official dfs_ephemeral on failure, with DriveSync auto-polling completion', async () => {
+  it.each([true, false])('uses ocamlfuse for Drive OAuth without launching rclone (mount success=%s)', async (ok) => {
+    const kernel = {
+      mountOAuthDrive: vi.fn().mockResolvedValue({ ok, timingsMs: { totalMs: 100, fuseMethod: 'ocamlfuse' } }),
+      mountDriveWithRclone: vi.fn(),
+      executePython: vi.fn().mockResolvedValue({ stdout: 'DRIVE_MOUNT_OK\nWS_READY', stderr: '' }),
+    };
+    const adapter = new LiveColabAdapter({
+      db: { getManagedRuntimeRow: () => undefined } as never,
+      accounts: {} as never, v1: {} as never, v2: {} as never, proxy: {} as never,
+      kernels: { getOrCreate: () => kernel } as never,
+      driveCredentials: { resolveForMount: async () => ({
+        credentialId: 'drive', summary: { source: 'oauth' }, rcloneIni: 'oauth-profile',
+      }) } as never,
+    });
+    adapter.setRuntimeAuthResolver(() => ({
+      accountId: 'acct', endpoint: 'ep', baseUrl: 'http://127.0.0.1:1', proxyToken: 'proxy-test',
+    }));
+    const onMounted = vi.fn();
+    await expect(adapter.mountDrive('rt', {
+      onAuthRequired: vi.fn(), onMounted, onCancelled: vi.fn(), onError: vi.fn(),
+    })).resolves.toBe('mounted');
+    expect(kernel.mountOAuthDrive).toHaveBeenCalledWith('oauth-profile');
+    expect(kernel.mountDriveWithRclone).not.toHaveBeenCalled();
+    expect(onMounted.mock.calls[0][0]).toBe(ok ? 'ocamlfuse' : 'dfs_ephemeral');
+    expect(kernel.executePython).toHaveBeenCalledTimes(ok ? 0 : 1);
+  });
+
+  it('does not forward raw kernel tracebacks from OAuth mount scripts', async () => {
+    const session = new HelperKernelSession({
+      runtimeId: 'rt', baseUrl: 'http://127.0.0.1:1', proxyToken: 'proxy-test',
+    });
+    const execute = vi.spyOn(session, 'executePython').mockResolvedValue({
+      stdout: '', stderr: 'secret-in-code', error: 'secret-in-code',
+    });
+    const result = await session.mountOAuthDrive('secret-in-code');
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('secret-in-code');
+    const script = execute.mock.calls[0][0];
+    expect(script.indexOf('hashlib.sha256(data)')).toBeGreaterThan(0);
+    expect(script.indexOf('hashlib.sha256(data)')).toBeLessThan(script.indexOf('dpkg-deb'));
+    expect(script).toContain('async_upload_queue=false');
+    expect(script).toContain('0o600');
+  });
+
+  it('preserves imported rclone remotes and falls back to official dfs_ephemeral on failure, with DriveSync auto-polling completion', async () => {
     const dir = makeTempDir('colabdeck-adapter-rclone-');
     const config = loadConfig({ dataDir: dir, initialMockMode: false });
     const db = new ColabDeckDb(config);
@@ -1901,7 +1964,7 @@ token = {"access_token":"b","refresh_token":"r2"}
           mountDriveWithRclone,
           executePython,
           sendColabInputReply,
-          unmountRcloneDrive: vi.fn(),
+          unmountManagedDrive: vi.fn(),
         }),
         get: () => undefined,
       } as unknown as HelperKernelManager;

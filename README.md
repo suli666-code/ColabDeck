@@ -18,7 +18,7 @@ ColabDeck 是一个面向 Google Colab 算力管理、远程交互终端、双�
 - **GPU / TPU / CPU 运行时管理与 CCU 监控**：统一管理多个 Colab Runtime（连接、保活、释放），实时轮询各账号的 CCU 余额、消耗速率与可用加速器规格。
 - **稳定交互式终端（xterm.js）**：内置 `TerminalBridge`，支持多标签会话隔离、输出控制序列清洗以及上游瞬断时的自动令牌刷新与透明重连。
 - **Google Drive 与本地目录双向同步**：提供独立文件管理器停靠栏，支持 Colab SSD 与已挂载 Google Drive 的浏览、文本预览/写入、打包上传（POSIX tar.gz）、文件夹下载与本地目录同步。
-- **Google Drive 一次授权、后续实例自动挂载**：支持自建 Desktop OAuth 客户端或导入 rclone 配置，凭据可按账号绑定或设为全局默认。新实例优先使用 rclone FUSE 自动挂载，界面显示挂载方式、耗时与失败后的官方授权入口。
+- **Google Drive 一次授权、后续实例自动挂载**。推荐使用 Drive OAuth，个人云盘通过 google-drive-ocamlfuse 挂载。导入的 rclone 配置仍使用 rclone。凭据可按账号绑定或设为全局默认。
 - **遥测监控与后台训练任务**：通过 Helper Kernel 与遥测服务实时采集 GPU 显存/温度/功耗/利用率、系统内存与 CUDA 训练进程，支持终止指定 PID、后台命令执行与训练状态追踪。
 - **算力使用账本**：自动记录各账号和实例的运行时长与 CCU 消耗，支持账本查看与导出。
 - **Electron 桌面端与 MCP Bridge**：支持系统托盘后台常驻、桌面通知，以及通过 stdio MCP Server（20 个工具）无缝对接 Codex 等 AI 编程助手。

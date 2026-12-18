@@ -321,6 +321,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
 
   async getTelemetry(runtimeId: string, mode: 'baseline' | 'deep'): Promise<TelemetrySnapshot> {
     const { baseUrl, proxyToken } = this.getRuntimeProxyAuth(runtimeId);
+    const initialKernel = this.kernels.get?.(runtimeId);
     const baseline = await this.proxy.getResources(baseUrl, proxyToken);
 
     let gpus = baseline.gpuName
@@ -345,7 +346,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
       baseline.gpuUtilizationPct !== undefined && baseline.gpuUtilizationPct > 5,
     );
 
-    if (mode === 'deep' && !this.kernels.get?.(runtimeId)?.isBusy?.()) {
+    if (mode === 'deep' && initialKernel === this.kernels.get?.(runtimeId) && !initialKernel?.isBusy?.()) {
       try {
         const kernel = this.kernels.getOrCreate(runtimeId, baseUrl, proxyToken);
         if (!kernel.isBusy?.()) {
@@ -396,7 +397,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     const kernel = this.kernels.get(runtimeId);
     if (!kernel) return;
     await Promise.race([
-      kernel.unmountRcloneDrive(8000),
+      kernel.unmountManagedDrive(8000),
       new Promise<void>((resolve) => {
         const t = setTimeout(resolve, 8500);
         t.unref?.();
@@ -428,35 +429,24 @@ export class LiveColabAdapter implements ColabBackendAdapter {
           this.driveCredentials.resolveForMount(accountId),
         ]);
         if (resolved) {
-          const rcloneRes = await kernel.mountDriveWithRclone({
-            rcloneIni: resolved.rcloneIni,
-            timeoutMs: 120_000,
-          });
-          if (rcloneRes.ok) {
+          // OAuth logins are ordinary My Drive credentials. Only explicit imports
+          // need rclone-specific options (shared drives, custom remotes, etc.).
+          const useOAuth = resolved.summary.source === 'oauth';
+          const result = useOAuth
+            ? await kernel.mountOAuthDrive(resolved.rcloneIni)
+            : await kernel.mountDriveWithRclone({ rcloneIni: resolved.rcloneIni, timeoutMs: 120_000 });
+          if (result.ok) {
             if (this.db.getManagedRuntimeRow(runtimeId)) {
               this.db.updateRuntimeDriveMounted(runtimeId, true);
             }
-            const method: DriveMountMethod = rcloneRes.alreadyMounted ? 'existing' : 'rclone';
+            const method: DriveMountMethod = result.alreadyMounted ? 'existing' : useOAuth ? 'ocamlfuse' : 'rclone';
             const totalMs = Math.max(1, Date.now() - mountStartedMs);
-            const pyTotalMs = rcloneRes.timingsMs?.totalMs ?? rcloneRes.durationMs ?? 0;
+            const pyTotalMs = result.timingsMs?.totalMs ?? result.durationMs ?? 0;
             const kernelMs = pyTotalMs > 0 ? Math.max(0, totalMs - pyTotalMs) : undefined;
             const timings: DriveMountTimings = {
               ...(kernelMs !== undefined ? { kernelMs } : {}),
-              ...(rcloneRes.timingsMs?.prepMs !== undefined ? { prepMs: rcloneRes.timingsMs.prepMs } : {}),
-              ...(rcloneRes.timingsMs?.rcloneDownloadMs !== undefined
-                ? { rcloneDownloadMs: rcloneRes.timingsMs.rcloneDownloadMs }
-                : {}),
-              ...(rcloneRes.timingsMs?.rcloneExtractMs !== undefined
-                ? { rcloneExtractMs: rcloneRes.timingsMs.rcloneExtractMs }
-                : {}),
-              ...(rcloneRes.timingsMs?.mountMs !== undefined ? { mountMs: rcloneRes.timingsMs.mountMs } : {}),
-              ...(rcloneRes.timingsMs?.workspaceMs !== undefined
-                ? { workspaceMs: rcloneRes.timingsMs.workspaceMs }
-                : {}),
+              ...result.timingsMs,
               totalMs,
-              ...(rcloneRes.timingsMs?.rcloneSource ? { rcloneSource: rcloneRes.timingsMs.rcloneSource } : {}),
-              ...(rcloneRes.timingsMs?.fuseMethod ? { fuseMethod: rcloneRes.timingsMs.fuseMethod } : {}),
-              ...(rcloneRes.timingsMs?.attempts !== undefined ? { attempts: rcloneRes.timingsMs.attempts } : {}),
             };
             console.info(
               `[ColabDeck][DriveMount] runtime=${runtimeId} method=${method} total=${totalMs}ms kernel=${timings.kernelMs ?? 0}ms prep=${timings.prepMs ?? 0}ms(dl=${timings.rcloneDownloadMs ?? 0}ms,ex=${timings.rcloneExtractMs ?? 0}ms,src=${timings.rcloneSource ?? '-'}) mount=${timings.mountMs ?? 0}ms ws=${timings.workspaceMs ?? 0}ms fuse=${timings.fuseMethod ?? '-'} attempts=${timings.attempts ?? 1}`,
@@ -466,8 +456,8 @@ export class LiveColabAdapter implements ColabBackendAdapter {
           }
 
           fallbackFromRclone = true;
-          fallbackReason = rcloneRes.error || 'rclone 自动挂载失败，已降级为官方授权';
-          if (rcloneRes.code === 'INVALID_GRANT') {
+          fallbackReason = result.error || '自动挂载失败，已切换为官方授权';
+          if (result.code === 'INVALID_GRANT') {
             this.driveCredentials.markCredentialError(resolved.credentialId, fallbackReason);
           }
         }

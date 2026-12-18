@@ -61,7 +61,7 @@ export const DriveConsentModal: React.FC<{
           <div className="mt-3 flex items-start gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
             <div>
-              <div className="font-semibold">rclone 自动挂载失败，已自动降级为官方授权</div>
+              <div className="font-semibold">Drive 自动挂载失败，已切换为官方授权</div>
               {pendingDriveAuth.fallbackReason && (
                 <div className="mt-0.5 text-amber-800">{pendingDriveAuth.fallbackReason}</div>
               )}

@@ -1,6 +1,7 @@
 import type { TelemetrySnapshot } from '@colab-deck/shared';
 import type { ColabBackendAdapter } from '../colab/adapter.js';
 import { ColabApiError } from '../colab/errors.js';
+import { ContentsHttpError } from '../colab/runtime-proxy.js';
 import type { ColabDeckDb } from '../db/sqlite.js';
 import type { EventBus } from './event-bus.js';
 import type { RuntimeService } from './runtimes.js';
@@ -82,6 +83,8 @@ export class TelemetryService {
     try {
       const adapter = this.getAdapter();
       const snap = await adapter.getTelemetry(runtimeId, mode);
+      // A response from before disconnect must not restart work on a closed kernel.
+      if (this.runtimeService.getRuntime(runtimeId)?.status !== 'connected') return snap;
       const active = Boolean(snap.hasActiveWorkload);
       if (active) {
         snap.keepAliveActive = true;
@@ -96,8 +99,11 @@ export class TelemetryService {
       this.recordSnapshot(snap);
       return snap;
     } catch (err) {
-      if (err instanceof ColabApiError && (err.code === 'RUNTIME_NOT_FOUND' || err.code === 'REAUTH_REQUIRED')) {
-        await this.runtimeService.handleRuntimePreempted(runtimeId);
+      if (
+        (err instanceof ColabApiError && (err.code === 'RUNTIME_NOT_FOUND' || err.code === 'REAUTH_REQUIRED')) ||
+        (err instanceof ContentsHttpError && (err.status === 404 || err.status === 401))
+      ) {
+        await this.runtimeService.verifyRuntimePresence(runtimeId);
       }
       throw err;
     }
