@@ -20,6 +20,7 @@ import {
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiClientError, type FilePreviewResponse } from '../api/client';
 import { useColabDeck } from '../api/ColabDeckContext';
+import { nextFileSort, sortFileEntries, type FileSort } from './file-order';
 
 interface UploadItem {
   file: File;
@@ -274,6 +275,17 @@ export const FileManagerDock: React.FC<{
   const [rootMode, setRootMode] = useState<RootMode>('ssd');
   const [currentPath, setCurrentPath] = useState('/content');
   const [query, setQuery] = useState('');
+  const [fileSort, setFileSort] = useState<FileSort>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('colabdeck.fileSort') ?? 'null');
+      if ((saved?.field === 'name' || saved?.field === 'modifiedAt') &&
+          (saved.direction === 'asc' || saved.direction === 'desc')) return saved;
+    } catch { /* Use the default when storage is unavailable. */ }
+    return { field: 'name', direction: 'asc' };
+  });
+  useEffect(() => {
+    try { localStorage.setItem('colabdeck.fileSort', JSON.stringify(fileSort)); } catch { /* Optional preference. */ }
+  }, [fileSort]);
   const [entries, setEntries] = useState<DriveEntry[]>([]);
   const [preview, setPreview] = useState<FilePreviewResponse | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1309,9 +1321,9 @@ export const FileManagerDock: React.FC<{
 
   const visibleEntries = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return entries;
-    return entries.filter((entry) => entry.name.toLowerCase().includes(q));
-  }, [entries, query]);
+    const filtered = q ? entries.filter((entry) => entry.name.toLowerCase().includes(q)) : entries;
+    return sortFileEntries(filtered, fileSort);
+  }, [entries, query, fileSort]);
 
   const selectedEntries = useMemo(
     () => entries.filter((entry) => selectedPaths.has(entry.path)),
@@ -1607,9 +1619,35 @@ export const FileManagerDock: React.FC<{
           <table className="w-full select-none text-left text-[13px]">
             <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-100 text-slate-700">
               <tr>
-                <th className="py-2 pl-3 pr-2 font-semibold">名称</th>
+                <th
+                  aria-sort={fileSort.field === 'name' ? fileSort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}
+                  className="py-2 pl-3 pr-2 font-semibold"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setFileSort((current) => nextFileSort(current, 'name'))}
+                    title="按名称排序，再次点击切换正序或逆序"
+                    className="inline-flex items-center gap-1 hover:text-blue-600"
+                  >
+                    名称
+                    {fileSort.field === 'name' && <ArrowUp aria-hidden="true" className={`h-3.5 w-3.5 ${fileSort.direction === 'desc' ? 'rotate-180' : ''}`} />}
+                  </button>
+                </th>
                 <th className="w-28 px-2 py-2 font-semibold">大小</th>
-                <th className="hidden w-48 px-2 py-2 pr-3 font-semibold md:table-cell">修改时间</th>
+                <th
+                  aria-sort={fileSort.field === 'modifiedAt' ? fileSort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}
+                  className="hidden w-48 px-2 py-2 pr-3 font-semibold md:table-cell"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setFileSort((current) => nextFileSort(current, 'modifiedAt'))}
+                    title="按修改时间排序，再次点击切换正序或逆序"
+                    className="inline-flex items-center gap-1 hover:text-blue-600"
+                  >
+                    修改时间
+                    {fileSort.field === 'modifiedAt' && <ArrowUp aria-hidden="true" className={`h-3.5 w-3.5 ${fileSort.direction === 'desc' ? 'rotate-180' : ''}`} />}
+                  </button>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
