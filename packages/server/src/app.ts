@@ -36,6 +36,7 @@ import { LocalFileSyncService } from './services/local-file-sync.js';
 import { RuntimeService } from './services/runtimes.js';
 import { TelemetryService } from './services/telemetry.js';
 import { TrainingMonitorService } from './services/training-monitor.js';
+import { installGlobalProxyFetch } from './utils/network-proxy.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -81,6 +82,7 @@ export interface ColabDeckApp extends AppContext {
 }
 
 export async function buildServerApp(options: ServerAppOptions = {}): Promise<ColabDeckApp> {
+  installGlobalProxyFetch();
   const config = loadConfig(options.configOverrides);
   const db = new ColabDeckDb(config);
   const eventBus = new EventBus();

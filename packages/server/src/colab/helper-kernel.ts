@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { CudaProcessInfo, DriveMountTimings, GpuDeviceMetrics } from '@colab-deck/shared';
 import WebSocket from 'ws';
 import { ColabApiError } from './errors.js';
+import { getProxyAgentForUrl } from '../utils/network-proxy.js';
 import { OCAMLFUSE_SETUP_PY } from './ocamlfuse.js';
 import {
   RCLONE_FALLBACK_CONFIG_PATH,
@@ -302,6 +303,7 @@ export class HelperKernelSession {
 
     const ws = new WebSocket(wsUrl, {
       headers: this.headers(),
+      agent: getProxyAgentForUrl(wsUrl),
     });
 
     await new Promise<void>((resolve, reject) => {

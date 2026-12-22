@@ -2,6 +2,16 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { CodeChallengeMethod, OAuth2Client } from 'google-auth-library';
 import type { StoredOAuthTokens } from '../db/sqlite.js';
+import { getProxyAgentForUrl } from '../utils/network-proxy.js';
+
+function applyProxyToOAuthClient(client: OAuth2Client): void {
+  const agent = getProxyAgentForUrl('https://oauth2.googleapis.com/token');
+  if (!agent) return;
+  client.transporter.defaults = {
+    ...client.transporter.defaults,
+    agent,
+  };
+}
 
 export const COLAB_BASE_SCOPES = [
   'profile',
@@ -51,6 +61,7 @@ export async function refreshGoogleToken(params: {
   refreshToken: string;
 }): Promise<StoredOAuthTokens> {
   const client = new OAuth2Client(params.clientId, params.clientSecret);
+  applyProxyToOAuthClient(client);
   client.setCredentials({ refresh_token: params.refreshToken });
   const response = await client.refreshAccessToken();
   const creds = response.credentials;
@@ -130,6 +141,7 @@ export async function startLoopbackOAuthFlow(params: {
 
   const redirectUri = `http://127.0.0.1:${addr.port}/callback`;
   const client = new OAuth2Client(params.clientId, params.clientSecret, redirectUri);
+  applyProxyToOAuthClient(client);
 
   const authUrl = client.generateAuthUrl({
     access_type: 'offline',

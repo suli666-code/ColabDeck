@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { cleanTerminalOutput } from '../utils/terminal-cleaner.js';
+import { getProxyAgentForUrl } from '../utils/network-proxy.js';
 import { safeCloseWebSocket } from './ws-utils.js';
 
 export const DEFAULT_TERMINAL_SESSION_ID = 'main';
@@ -704,6 +705,7 @@ export function createLiveColabTtyUpstream(params: {
         'X-Colab-Runtime-Proxy-Token': params.proxyToken,
         'X-Colab-Client-Agent': 'vscode',
       },
+      agent: getProxyAgentForUrl(ttyUrl),
     });
 
     let settled = false;
@@ -863,6 +865,7 @@ export async function createJupyterTerminalUpstream(params: {
   return new Promise((resolve, reject) => {
     const upstreamWs = new WebSocket(wsUrl, {
       headers: commonHeaders,
+      agent: getProxyAgentForUrl(wsUrl),
     });
 
     let settled = false;

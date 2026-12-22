@@ -520,7 +520,14 @@ export class ColabDeckDb {
 
   updateAccountCcu(accountId: string, ccu: CcuInfo): void {
     this.db
-      .prepare('UPDATE accounts SET last_ccu_json = ?, updated_at = ? WHERE id = ?')
+      .prepare(
+        `UPDATE accounts
+         SET last_ccu_json = ?,
+             status = CASE WHEN status = 'error' THEN 'active' ELSE status END,
+             status_message = CASE WHEN status = 'error' THEN NULL ELSE status_message END,
+             updated_at = ?
+         WHERE id = ?`,
+      )
       .run(JSON.stringify(ccu), new Date().toISOString(), accountId);
   }
 
