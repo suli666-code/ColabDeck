@@ -829,14 +829,10 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
   const openDeleteConfirmAtPoint = (targetEntries: DriveEntry[], x: number, y: number) => {
     if (deleting || targetEntries.length === 0) return;
     setContextMenu(null);
-    const popoverWidth = 224;
-    const left = Math.max(8, Math.min(x, window.innerWidth - popoverWidth - 8));
-    const showAbove = window.innerHeight - y < 120 && y > 120;
     setConfirmDelete({
       entries: targetEntries,
-      left,
-      top: showAbove ? Math.max(8, y - 6) : Math.min(y + 6, window.innerHeight - 110),
-      placement: showAbove ? 'top' : 'bottom',
+      x,
+      y,
     });
   };
 

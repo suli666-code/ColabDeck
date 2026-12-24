@@ -31,9 +31,8 @@ export interface DeleteTombstone {
 
 export interface ConfirmDeleteState {
   entries: DriveEntry[];
-  top: number;
-  left: number;
-  placement: 'top' | 'bottom';
+  x: number;
+  y: number;
 }
 
 export interface ContextMenuState {

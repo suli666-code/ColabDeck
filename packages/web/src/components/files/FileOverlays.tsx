@@ -13,9 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import React from 'react';
+import React, { useLayoutEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { FilePreviewResponse } from '../../api/client';
 import { GlassModal } from '../../ui/GlassModal';
+import { placeFileOverlay } from './overlay-position';
 import {
   formatBytes,
   type ConfirmDeleteState,
@@ -69,23 +71,45 @@ export const FileOverlays: React.FC<{
   preview,
   onClosePreview,
 }) => {
+  const [confirmPosition, setConfirmPosition] = useState({ top: 0, left: 0 });
+  useLayoutEffect(() => {
+    const panel = confirmPopoverRef.current;
+    if (!confirmDelete || !panel) return;
+    const position = () => {
+      setConfirmPosition(placeFileOverlay(
+        confirmDelete,
+        { width: panel.offsetWidth, height: panel.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight },
+        true,
+      ));
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [confirmDelete, confirmPopoverRef]);
+
   const menuItemClass =
     'flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] text-[var(--text-secondary)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)]';
 
-  return (
+  // Escape the file island's overflow clipping and backdrop-filter containing block.
+  return createPortal(
     <>
       <AnimatePresence>
         {contextMenu && (
-          <motion.div
+          <div
             key="file-context-menu"
             ref={contextMenuRef}
+            style={{ top: menuPos.top, left: menuPos.left }}
+            className="app-no-drag fixed z-50 max-w-[calc(100vw-16px)]"
+          >
+          <motion.div
             role="menu"
             initial={{ opacity: 0, scale: 0.94 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.95 }}
             transition={{ type: 'spring', stiffness: 520, damping: 34 }}
-            style={{ top: menuPos.top, left: menuPos.left }}
-            className="glass-elevated app-no-drag fixed z-50 min-w-[200px] rounded-[20px] p-1.5"
+            className="glass-elevated max-h-[calc(100dvh-16px)] min-w-[200px] overflow-y-auto rounded-[20px] p-1.5"
           >
             {contextMenu.kind === 'blank' ? (
               <>
@@ -221,26 +245,26 @@ export const FileOverlays: React.FC<{
               })()
             ) : null}
           </motion.div>
+          </div>
         )}
       </AnimatePresence>
 
       <AnimatePresence>
         {confirmDelete && (
-          <motion.div
+          <div
             key="delete-confirm-popover"
             ref={confirmPopoverRef}
+            style={confirmPosition}
+            className="app-no-drag fixed z-50 w-[260px] max-w-[calc(100vw-16px)]"
+          >
+          <motion.div
             role="dialog"
             aria-label="确认删除"
             initial={{ opacity: 0, scale: 0.94 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.95 }}
             transition={{ type: 'spring', stiffness: 480, damping: 32 }}
-            style={{
-              top: confirmDelete.top,
-              left: confirmDelete.left,
-              transform: confirmDelete.placement === 'top' ? 'translateY(-100%)' : undefined,
-            }}
-            className="glass-elevated app-no-drag fixed z-50 w-[260px] rounded-[20px] p-4"
+            className="glass-elevated max-h-[calc(100dvh-16px)] overflow-y-auto rounded-[20px] p-4"
           >
             <p className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
               {confirmDelete.entries.length === 1
@@ -271,6 +295,7 @@ export const FileOverlays: React.FC<{
               </button>
             </div>
           </motion.div>
+          </div>
         )}
       </AnimatePresence>
 
@@ -313,6 +338,7 @@ export const FileOverlays: React.FC<{
           </>
         )}
       </GlassModal>
-    </>
+    </>,
+    document.body,
   );
 };
