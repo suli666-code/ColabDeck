@@ -25,6 +25,8 @@ function isTerminalStatus(status: TransferTask['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
 
+const TRANSFER_THROTTLE_MS = 80;
+
 export class DriveSyncService {
   private readonly getAdapter: () => ColabBackendAdapter;
   private readonly runtimeService: RuntimeService;
@@ -35,6 +37,9 @@ export class DriveSyncService {
     string,
     { task: TransferTask; abortController: AbortController }
   >();
+  private readonly transferEmitTimers = new Map<string, NodeJS.Timeout>();
+  private readonly pendingTransferEmits = new Map<string, TransferTask>();
+  private readonly lastEmittedTransferStatus = new Map<string, TransferTask['status']>();
   private readonly inFlightMounts = new Map<
     string,
     Promise<{
@@ -69,11 +74,55 @@ export class DriveSyncService {
     this.onOpenExternal = deps.onOpenExternal;
   }
 
-  private emitTransfer(task: TransferTask): void {
+  private flushTransferEmit(taskId: string): void {
+    const timer = this.transferEmitTimers.get(taskId);
+    if (timer) {
+      clearTimeout(timer);
+      this.transferEmitTimers.delete(taskId);
+    }
+    const pending = this.pendingTransferEmits.get(taskId);
+    if (!pending) return;
+    this.pendingTransferEmits.delete(taskId);
+    this.lastEmittedTransferStatus.set(taskId, pending.status);
     this.eventBus.emit({
       type: 'transfer.updated',
-      task: { ...task },
+      task: pending,
     });
+  }
+
+  private emitTransfer(task: TransferTask): void {
+    const snapshot = { ...task };
+    const prevStatus = this.lastEmittedTransferStatus.get(snapshot.id);
+    const isProgressStatus = snapshot.status === 'uploading' || snapshot.status === 'packing';
+    const isPhaseTransition = prevStatus !== snapshot.status;
+
+    if (!isProgressStatus || isPhaseTransition) {
+      const existingTimer = this.transferEmitTimers.get(snapshot.id);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        this.transferEmitTimers.delete(snapshot.id);
+      }
+      this.pendingTransferEmits.delete(snapshot.id);
+      if (isTerminalStatus(snapshot.status)) {
+        this.lastEmittedTransferStatus.delete(snapshot.id);
+      } else {
+        this.lastEmittedTransferStatus.set(snapshot.id, snapshot.status);
+      }
+      this.eventBus.emit({
+        type: 'transfer.updated',
+        task: snapshot,
+      });
+      return;
+    }
+
+    this.pendingTransferEmits.set(snapshot.id, snapshot);
+    if (!this.transferEmitTimers.has(snapshot.id)) {
+      const timer = setTimeout(() => {
+        this.flushTransferEmit(snapshot.id);
+      }, TRANSFER_THROTTLE_MS);
+      timer.unref?.();
+      this.transferEmitTimers.set(snapshot.id, timer);
+    }
   }
 
   private pruneTransfers(): void {
@@ -159,6 +208,11 @@ export class DriveSyncService {
         this.autoOpenedConsentUrls.delete(key);
       }
     }
+    for (const [id, entry] of this.transfers.entries()) {
+      if (entry.task.runtimeId === runtimeId && !isTerminalStatus(entry.task.status)) {
+        this.cancelTransfer(id);
+      }
+    }
   }
 
   stop(): void {
@@ -166,6 +220,12 @@ export class DriveSyncService {
       clearInterval(timer);
     }
     this.authPollTimers.clear();
+    for (const timer of this.transferEmitTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.transferEmitTimers.clear();
+    this.pendingTransferEmits.clear();
+    this.lastEmittedTransferStatus.clear();
     this.pendingConsentMeta.clear();
     this.autoOpenedConsentUrls.clear();
   }

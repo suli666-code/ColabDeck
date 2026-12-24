@@ -76,4 +76,9 @@ export type ServerEvent =
       type: 'codex.activity';
       timestamp: string;
       toolName: string;
+    }
+  | {
+      type: 'capy.activity';
+      timestamp: string;
+      toolName: string;
     };

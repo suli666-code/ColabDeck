@@ -120,11 +120,19 @@ pnpm pack:exe
 
 `@colab-deck/desktop` 内置 `mcp-bridge.cjs`（基于 `@modelcontextprotocol/sdk` 的 stdio MCP Server），可通过服务端的 `CodexIntegrationService`（`/api/codex/sync`）自动发现并写入配置。
 
+> **给 AI 助手的完整接入指引**：请直接将 [docs/mcp-setup-for-ai.md](./docs/mcp-setup-for-ai.md) 交给 Claude Code、Codex、Cursor、Antigravity、Capy 等 AI 工具，其中包含本机路径自助探测命令、各客户端配置模板、20 个 MCP 工具速查表与推荐工作流。
+
 暴露的 MCP 工具涵盖：
 - **账号与状态**：`get_workbench_status`、`list_accounts_and_specs`、`activate_account`、`start_google_login`
 - **运行时控制**：`connect_runtime`、`disconnect_runtime`、`get_telemetry`、`kill_process`
 - **终端与训练**：`terminal_send`、`terminal_read`、`exec_background`、`watch_training`
 - **Drive 与文件同步**：`mount_drive`、`continue_drive_auth`、`upload_local_path`、`download_to_local_path`、`list_remote_files`、`read_remote_file`、`write_remote_file`、`mutate_remote_path`
+
+### Capy 接入
+
+桌面端会自动生成可导入 Capy 的 MCP 配置 `%LOCALAPPDATA%\colab-deck\capy\colab-deck-mcp.json`（`mcpServers` JSON，服务 Key 为 `colab-deck`）。也可以点击工具栏「接入 Capy」或托盘菜单「重新生成 Capy MCP 导入配置」重新生成并复制到剪贴板，然后在 Capy 的「设置 → MCP & plugins → Add server → Advanced」中粘贴导入。
+
+仓库内置 `.agents/skills/colab-deck/SKILL.md` 仓库技能，Capy 在设备线程中会自动读取，按 ColabDeck 工作流操控算力卡、终端与训练监控。
 
 ---
 

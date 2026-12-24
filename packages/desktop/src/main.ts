@@ -33,6 +33,7 @@ let tray: Tray | null = null;
 let serverApp: ColabDeckApp | null = null;
 let baseUrl = '';
 let isQuitting = false;
+let currentTheme: 'dark' | 'light' = 'dark';
 
 function resolveDesktopAssets() {
   const isPackaged = app.isPackaged;
@@ -87,6 +88,7 @@ function showDesktopNotification(title: string, body: string, iconPath?: string)
 
 function createMainWindow(showImmediately: boolean) {
   const { windowIconPath } = resolveDesktopAssets();
+  const isWin = process.platform === 'win32';
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -95,6 +97,17 @@ function createMainWindow(showImmediately: boolean) {
     show: showImmediately,
     title: 'ColabDeck 工作台',
     autoHideMenuBar: true,
+    backgroundColor: currentTheme === 'light' ? '#edf1f7' : '#060a12',
+    ...(isWin
+      ? {
+          titleBarStyle: 'hidden' as const,
+          titleBarOverlay: {
+            color: '#00000000',
+            symbolColor: currentTheme === 'light' ? '#0f172a' : '#f1f5f9',
+            height: 52,
+          },
+        }
+      : {}),
     icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
     webPreferences: {
       contextIsolation: true,
@@ -183,6 +196,34 @@ function createTray(trayIconPath: string, windowIconPath: string) {
         },
         { type: 'separator' },
         {
+          label: '重新生成 Capy MCP 导入配置',
+          click: () => {
+            if (!serverApp) return;
+            try {
+              const { bridgePath } = resolveDesktopAssets();
+              const status = serverApp.capyIntegration.syncConfig({
+                exePath: process.execPath,
+                bridgePath,
+                nodeCommand: process.execPath,
+              });
+              showDesktopNotification(
+                'ColabDeck · Capy 配置已生成',
+                status.pathValid
+                  ? `已写入 ${status.configPath}，可在 Capy 设置 → MCP 与插件 中导入`
+                  : '已写入配置，请确认路径是否有效',
+                windowIconPath,
+              );
+            } catch (err) {
+              showDesktopNotification(
+                'ColabDeck · Capy 配置生成失败',
+                err instanceof Error ? err.message : String(err),
+                windowIconPath,
+              );
+            }
+          },
+        },
+        { type: 'separator' },
+        {
           label: '彻底退出（停止后台守护服务）',
           click: () => {
             void quitCompletely();
@@ -255,12 +296,29 @@ app.whenReady().then(async () => {
       bridgePath,
       nodeCommand: process.execPath,
     },
+    capyDefaults: {
+      exePath: process.execPath,
+      bridgePath,
+      nodeCommand: process.execPath,
+    },
     desktopHooks: {
+      isFramelessWindow: process.platform === 'win32',
       onOpenExternal: (url) => {
         void shell.openExternal(url);
       },
       onFocusWindow: () => {
         focusMainWindow();
+      },
+      onThemeChanged: (theme) => {
+        currentTheme = theme;
+        if (mainWindow && !mainWindow.isDestroyed() && process.platform === 'win32') {
+          mainWindow.setBackgroundColor(theme === 'light' ? '#edf1f7' : '#060a12');
+          mainWindow.setTitleBarOverlay({
+            color: '#00000000',
+            symbolColor: theme === 'light' ? '#0f172a' : '#f1f5f9',
+            height: 52,
+          });
+        }
       },
     },
   });
@@ -287,6 +345,15 @@ app.whenReady().then(async () => {
       });
     } catch (err) {
       console.error('[ColabDeck] Failed to auto-sync Codex integration:', err);
+    }
+    try {
+      serverApp.capyIntegration.syncConfig({
+        exePath: process.execPath,
+        bridgePath,
+        nodeCommand: process.execPath,
+      });
+    } catch (err) {
+      console.error('[ColabDeck] Failed to auto-sync Capy integration:', err);
     }
   }
 

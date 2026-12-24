@@ -5,6 +5,7 @@ import type { ServerEvent } from '@colab-deck/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { buildServerApp } from '../src/app.js';
+import { CapyIntegrationService } from '../src/services/capy-integration.js';
 import { CodexIntegrationService } from '../src/services/codex-integration.js';
 import { cleanTerminalOutput, extractTrainingMetrics } from '../src/utils/terminal-cleaner.js';
 
@@ -380,5 +381,76 @@ describe('CodexIntegrationService lossless config.toml surgery & skill sync', ()
     expect(
       fs.existsSync(path.join(codexHome, 'skills', 'colab-deck', 'agents', 'openai.yaml')),
     ).toBe(true);
+  });
+});
+
+describe('CapyIntegrationService MCP import config generation', () => {
+  it('writes mcpServers JSON, validates paths, and updates paths in place', () => {
+    const dataDir = makeTempDir('colabdeck-capy-data-');
+    const capyDir = makeTempDir('colabdeck-capy-dir-');
+    const fakeBinDir = makeTempDir('colabdeck-capy-bin-');
+
+    const fakeExe = path.join(fakeBinDir, 'ColabDeck.exe');
+    const fakeBridge = path.join(fakeBinDir, 'mcp-bridge.cjs');
+    fs.writeFileSync(fakeExe, 'exe-placeholder', 'utf8');
+    fs.writeFileSync(fakeBridge, 'bridge-placeholder', 'utf8');
+
+    const service = new CapyIntegrationService({
+      config: {
+        host: '127.0.0.1',
+        port: 3845,
+        dataDir,
+        dbPath: path.join(dataDir, 'colab-deck.db'),
+        masterKeyPath: path.join(dataDir, 'master.key'),
+        initialMockMode: true,
+        envColabClientId: '',
+        envColabClientSecret: '',
+        envDriveClientId: '',
+        envDriveClientSecret: '',
+      },
+      capyDir,
+      defaultExePath: fakeExe,
+      defaultBridgePath: fakeBridge,
+      defaultNodeCommand: fakeExe,
+    });
+
+    const st1 = service.syncConfig();
+    expect(st1.configured).toBe(true);
+    expect(st1.pathValid).toBe(true);
+    expect(st1.serverKey).toBe('colab-deck');
+    expect(st1.configPath).toBe(path.join(capyDir, 'colab-deck-mcp.json'));
+
+    const raw = JSON.parse(fs.readFileSync(st1.configPath, 'utf8')) as {
+      mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
+    };
+    expect(raw.mcpServers['colab-deck']).toEqual({
+      command: fakeExe,
+      args: [fakeBridge],
+      env: {
+        ELECTRON_RUN_AS_NODE: '1',
+        COLAB_DECK_EXE_PATH: fakeExe,
+        COLAB_DECK_DATA_DIR: dataDir,
+      },
+    });
+    expect(st1.mcpConfig.mcpServers['colab-deck']?.args).toEqual([fakeBridge]);
+
+    const fakeExe2 = path.join(fakeBinDir, 'ColabDeck2.exe');
+    fs.writeFileSync(fakeExe2, 'exe2', 'utf8');
+    const st2 = service.syncConfig({ exePath: fakeExe2, nodeCommand: fakeExe2 });
+    expect(st2.pathValid).toBe(true);
+    const raw2 = JSON.parse(fs.readFileSync(st2.configPath, 'utf8')) as typeof raw;
+    expect(Object.keys(raw2.mcpServers)).toEqual(['colab-deck']);
+    expect(raw2.mcpServers['colab-deck']?.env.COLAB_DECK_EXE_PATH).toBe(fakeExe2);
+
+    const missingBridge = service.syncConfig({
+      bridgePath: path.join(fakeBinDir, 'missing-bridge.cjs'),
+    });
+    expect(missingBridge.configured).toBe(true);
+    expect(missingBridge.pathValid).toBe(false);
+
+    service.recordMcpActivity('get_workbench_status');
+    const st3 = service.getStatus();
+    expect(st3.lastMcpTool).toBe('get_workbench_status');
+    expect(st3.lastMcpCallAt).not.toBeNull();
   });
 });

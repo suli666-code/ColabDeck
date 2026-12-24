@@ -1,0 +1,521 @@
+import type {
+  AcceleratorModel,
+  AccountSummary,
+  AppSettings,
+  CapyIntegrationStatus,
+  CodexIntegrationStatus,
+  DriveCredentialSummary,
+  LedgerSummary,
+  PreemptedRuntimeNotice,
+  RuntimeInstance,
+  RuntimeQueueState,
+  ServerEvent,
+  TelemetrySnapshot,
+  TransferTask,
+} from '@colab-deck/shared';
+import { api } from '../api/client';
+import { createStore, useStoreSelector } from './createStore';
+
+export type ThemeMode = 'dark' | 'light';
+
+export interface PendingDriveAuth {
+  runtimeId: string;
+  consentUrl: string;
+  fallbackFromRclone?: boolean;
+  fallbackReason?: string;
+}
+
+export interface ToastMessage {
+  id: string;
+  kind: 'info' | 'success' | 'warning' | 'error';
+  text: string;
+}
+
+export interface WorkbenchState {
+  theme: ThemeMode;
+  wsConnected: boolean;
+  accounts: AccountSummary[];
+  refreshingCcu: boolean;
+  runtimes: RuntimeInstance[];
+  selectedRuntimeId: string | null;
+  telemetryByRuntime: Record<string, TelemetrySnapshot[]>;
+  ledgerSummary: LedgerSummary | null;
+  settings: AppSettings | null;
+  queueProgress: { requestId: string; accountId: string; state: RuntimeQueueState } | null;
+  pendingDriveAuth: PendingDriveAuth | null;
+  preemptedNotice: PreemptedRuntimeNotice | null;
+  relaunchingPreempted: boolean;
+  toasts: ToastMessage[];
+  transfers: TransferTask[];
+  codexStatus: CodexIntegrationStatus | null;
+  capyStatus: CapyIntegrationStatus | null;
+  driveCredentials: DriveCredentialSummary[];
+}
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem('colabdeck.theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'dark';
+}
+
+export function applyDocumentTheme(theme: ThemeMode, notifyDesktop = true): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.theme = theme;
+  }
+  try {
+    window.localStorage.setItem('colabdeck.theme', theme);
+  } catch {
+    // Ignore storage access errors
+  }
+  if (notifyDesktop && typeof fetch !== 'undefined') {
+    void fetch('/api/desktop/theme', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ theme }),
+    }).catch(() => undefined);
+  }
+}
+
+const initialTheme = typeof window !== 'undefined' ? readInitialTheme() : 'dark';
+if (typeof document !== 'undefined') {
+  document.documentElement.dataset.theme = initialTheme;
+}
+
+export const workbenchStore = createStore<WorkbenchState>({
+  theme: initialTheme,
+  wsConnected: false,
+  accounts: [],
+  refreshingCcu: false,
+  runtimes: [],
+  selectedRuntimeId: null,
+  telemetryByRuntime: {},
+  ledgerSummary: null,
+  settings: null,
+  queueProgress: null,
+  pendingDriveAuth: null,
+  preemptedNotice: null,
+  relaunchingPreempted: false,
+  toasts: [],
+  transfers: [],
+  codexStatus: null,
+  capyStatus: null,
+  driveCredentials: [],
+});
+
+const EMPTY_TELEMETRY: TelemetrySnapshot[] = [];
+
+export function shallowEqualArray<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (Object.is(a, b)) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!Object.is(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+// Actions
+export function setTheme(theme: ThemeMode): void {
+  workbenchStore.setState({ theme });
+  applyDocumentTheme(theme, true);
+}
+
+export function toggleTheme(): void {
+  setTheme(workbenchStore.getState().theme === 'dark' ? 'light' : 'dark');
+}
+
+export function setSelectedRuntimeId(id: string | null): void {
+  workbenchStore.setState({ selectedRuntimeId: id });
+}
+
+export function setPendingDriveAuth(val: PendingDriveAuth | null): void {
+  workbenchStore.setState({ pendingDriveAuth: val });
+}
+
+export function setCodexStatus(status: CodexIntegrationStatus | null): void {
+  workbenchStore.setState({ codexStatus: status });
+}
+
+export function setCapyStatus(status: CapyIntegrationStatus | null): void {
+  workbenchStore.setState({ capyStatus: status });
+}
+
+const toastTimers = new Map<string, number>();
+
+export function pushToast(kind: ToastMessage['kind'], text: string): void {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  workbenchStore.setState((prev) => ({
+    toasts: [...prev.toasts.slice(-4), { id, kind, text }],
+  }));
+  const timer = window.setTimeout(() => {
+    toastTimers.delete(id);
+    dismissToast(id);
+  }, 4500);
+  toastTimers.set(id, timer);
+}
+
+export function dismissToast(id: string): void {
+  const timer = toastTimers.get(id);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    toastTimers.delete(id);
+  }
+  workbenchStore.setState((prev) => ({
+    toasts: prev.toasts.filter((t) => t.id !== id),
+  }));
+}
+
+export function dismissTransfer(id: string): void {
+  workbenchStore.setState((prev) => ({
+    transfers: prev.transfers.filter((t) => t.id !== id),
+  }));
+}
+
+export function clearCompletedTransfers(): void {
+  workbenchStore.setState((prev) => ({
+    transfers: prev.transfers.filter(
+      (t) => t.status !== 'completed' && t.status !== 'failed' && t.status !== 'cancelled',
+    ),
+  }));
+}
+
+export async function refreshCcu(notify = true): Promise<void> {
+  workbenchStore.setState({ refreshingCcu: true });
+  try {
+    const res = await api.refreshAllCcu();
+    workbenchStore.setState({ accounts: res.accounts });
+    const sum = await api.getLedgerSummary();
+    workbenchStore.setState({ ledgerSummary: sum.summary });
+    const failed = res.accounts.filter((a) => a.ccuRefreshError || !a.ccu);
+    if (notify && failed.length) {
+      pushToast('warning', `${failed.length} 个账号未能更新 CU 余额，请查看账号管理`);
+    } else if (notify && res.accounts.length) {
+      pushToast('success', 'CU 余额已刷新');
+    }
+  } catch (err) {
+    pushToast('error', err instanceof Error ? err.message : '账单刷新失败');
+  } finally {
+    workbenchStore.setState({ refreshingCcu: false });
+  }
+}
+
+export async function refreshAll(): Promise<void> {
+  const [accts, rts, sum, cfg, tr, codex, capy, driveCreds] = await Promise.all([
+    api.listAccounts(),
+    api.listRuntimes(),
+    api.getLedgerSummary(),
+    api.getSettings(),
+    api.listTransfers().catch(() => ({ transfers: [] as TransferTask[] })),
+    api.getCodexStatus().catch(() => null),
+    api.getCapyStatus().catch(() => null),
+    api.listDriveCredentials().catch(() => null),
+  ]);
+
+  workbenchStore.setState((prev) => {
+    const nextRuntimes = rts.runtimes;
+    const keepSelected =
+      prev.selectedRuntimeId && nextRuntimes.some((r) => r.id === prev.selectedRuntimeId);
+    const managed = nextRuntimes.filter((r) => r.ownership === 'managed');
+    return {
+      accounts: accts.accounts,
+      runtimes: nextRuntimes,
+      selectedRuntimeId: keepSelected
+        ? prev.selectedRuntimeId
+        : (managed[0]?.id ?? nextRuntimes[0]?.id ?? null),
+      ledgerSummary: sum.summary,
+      settings: cfg.settings,
+      transfers: tr.transfers,
+      ...(codex ? { codexStatus: codex.status } : {}),
+      ...(capy ? { capyStatus: capy.status } : {}),
+      ...(driveCreds ? { driveCredentials: driveCreds.credentials } : {}),
+    };
+  });
+}
+
+export function dismissPreemptedNotice(runtimeId?: string): void {
+  const targetId = runtimeId ?? workbenchStore.getState().preemptedNotice?.runtimeId;
+  if (targetId) {
+    void api.dismissPreempted(targetId).catch(() => undefined);
+  }
+  workbenchStore.setState({ preemptedNotice: null });
+}
+
+export async function relaunchPreemptedRuntime(
+  overrideNotice?: PreemptedRuntimeNotice,
+): Promise<void> {
+  const state = workbenchStore.getState();
+  const target = overrideNotice ?? state.preemptedNotice;
+  if (!target || state.relaunchingPreempted) return;
+  workbenchStore.setState({ relaunchingPreempted: true });
+  try {
+    const fallbacks: AcceleratorModel[] =
+      target.accelerator === 'A100'
+        ? ['L4', 'T4']
+        : target.accelerator === 'L4'
+          ? ['T4']
+          : [];
+    const res = await api.connectRuntime({
+      accountId: target.accountId,
+      label: target.label,
+      variant: target.variant,
+      accelerator: target.accelerator,
+      fallbackAccelerators: fallbacks,
+      highMem: target.shape === 'SHAPE_HIGHMEM',
+      retryOnUnavailable: true,
+      retryIntervalSec: 8,
+      maxRetryAttempts: 4,
+    });
+    setSelectedRuntimeId(res.runtime.id);
+    await api.dismissPreempted(target.runtimeId).catch(() => undefined);
+    workbenchStore.setState((prev) => ({
+      preemptedNotice:
+        prev.preemptedNotice?.runtimeId === target.runtimeId ? null : prev.preemptedNotice,
+    }));
+    pushToast(
+      'success',
+      `已重开 ${res.runtime.accelerator} (${res.runtime.endpoint})，正在恢复工作区`,
+    );
+  } catch (err) {
+    pushToast('error', err instanceof Error ? err.message : '重开实例失败');
+  } finally {
+    workbenchStore.setState({ relaunchingPreempted: false });
+  }
+}
+
+export function handleServerEvent(event: ServerEvent): void {
+  switch (event.type) {
+    case 'accounts.updated':
+      workbenchStore.setState({ accounts: event.accounts });
+      break;
+    case 'runtimes.updated':
+      workbenchStore.setState((prev) => {
+        const nextRuntimes = event.runtimes;
+        const keepSelected =
+          prev.selectedRuntimeId && nextRuntimes.some((r) => r.id === prev.selectedRuntimeId);
+        const managed = nextRuntimes.filter((r) => r.ownership === 'managed');
+        return {
+          runtimes: nextRuntimes,
+          queueProgress: null,
+          selectedRuntimeId: keepSelected
+            ? prev.selectedRuntimeId
+            : (managed[0]?.id ?? nextRuntimes[0]?.id ?? null),
+        };
+      });
+      break;
+    case 'runtime.queue_progress':
+      workbenchStore.setState({
+        queueProgress: {
+          requestId: event.requestId,
+          accountId: event.accountId,
+          state: event.state,
+        },
+      });
+      break;
+    case 'runtime.preempted':
+      workbenchStore.setState({ preemptedNotice: event.notice });
+      pushToast(
+        'warning',
+        `实例 ${event.notice.accelerator} 已被远端回收，终端输出与云盘工作区已保留`,
+      );
+      break;
+    case 'telemetry.tick':
+      workbenchStore.setState((prev) => {
+        const list = prev.telemetryByRuntime[event.snapshot.runtimeId] ?? [];
+        return {
+          telemetryByRuntime: {
+            ...prev.telemetryByRuntime,
+            [event.snapshot.runtimeId]: [...list.slice(-59), event.snapshot],
+          },
+        };
+      });
+      break;
+    case 'drive.auth_required':
+      workbenchStore.setState({
+        pendingDriveAuth: {
+          runtimeId: event.runtimeId,
+          consentUrl: event.consentUrl,
+          fallbackFromRclone: event.fallbackFromRclone,
+          fallbackReason: event.fallbackReason,
+        },
+      });
+      if (event.fallbackFromRclone && event.fallbackReason) {
+        pushToast('warning', `Drive 自动挂载已降级：${event.fallbackReason}`);
+      }
+      break;
+    case 'drive.mount_status':
+      if (event.status === 'mounted') {
+        workbenchStore.setState({ pendingDriveAuth: null });
+        const timingParts: string[] = [];
+        if (typeof event.timings?.kernelMs === 'number') {
+          timingParts.push(`内核 ${(event.timings.kernelMs / 1000).toFixed(1)}s`);
+        }
+        if (typeof event.timings?.prepMs === 'number') {
+          timingParts.push(`准备 ${(event.timings.prepMs / 1000).toFixed(1)}s`);
+        }
+        if (typeof event.timings?.mountMs === 'number') {
+          timingParts.push(`挂载 ${(event.timings.mountMs / 1000).toFixed(1)}s`);
+        }
+        if (
+          typeof event.timings?.workspaceMs === 'number' &&
+          event.timings.workspaceMs >= 500
+        ) {
+          timingParts.push(`工作区 ${(event.timings.workspaceMs / 1000).toFixed(1)}s`);
+        }
+        const timingDetail = timingParts.length > 0 ? `：${timingParts.join(' / ')}` : '';
+        const timingLabel =
+          typeof event.durationMs === 'number' && event.durationMs > 0
+            ? ` · ${(event.durationMs / 1000).toFixed(1)}s${timingDetail}`
+            : '';
+        pushToast(
+          'success',
+          event.method === 'rclone' || event.method === 'ocamlfuse'
+            ? `Google Drive 已自动挂载（${event.method}${timingLabel}），/content/workspace 已就绪`
+            : 'Google Drive 与 /content/workspace 工作区已就绪',
+        );
+      } else if (event.status === 'cancelled') {
+        workbenchStore.setState({ pendingDriveAuth: null });
+        pushToast('info', '已取消 Google Drive 挂载授权');
+      } else if (event.status === 'error') {
+        pushToast('error', `Drive 挂载失败: ${event.message || '未知错误'}`);
+      }
+      break;
+    case 'drive.credentials_updated':
+      workbenchStore.setState({ driveCredentials: event.credentials });
+      break;
+    case 'transfer.updated':
+      workbenchStore.setState((prev) => {
+        const idx = prev.transfers.findIndex((t) => t.id === event.task.id);
+        if (idx === -1) {
+          return { transfers: [event.task, ...prev.transfers].slice(0, 25) };
+        }
+        const next = [...prev.transfers];
+        next[idx] = event.task;
+        return { transfers: next };
+      });
+      break;
+    case 'ledger.updated':
+      workbenchStore.setState({ ledgerSummary: event.summary });
+      break;
+    case 'training.alert':
+      pushToast(event.level, `${event.title}: ${event.message}`);
+      break;
+    case 'codex.activity':
+      workbenchStore.setState((prev) => ({
+        codexStatus: prev.codexStatus
+          ? {
+              ...prev.codexStatus,
+              lastMcpCallAt: event.timestamp,
+              lastMcpTool: event.toolName,
+            }
+          : prev.codexStatus,
+      }));
+      break;
+    case 'capy.activity':
+      workbenchStore.setState((prev) => ({
+        capyStatus: prev.capyStatus
+          ? {
+              ...prev.capyStatus,
+              lastMcpCallAt: event.timestamp,
+              lastMcpTool: event.toolName,
+            }
+          : prev.capyStatus,
+      }));
+      break;
+  }
+}
+
+// Fine-grained React hooks (isolate high-frequency telemetry & transfer ticks)
+export function useTheme(): ThemeMode {
+  return useStoreSelector(workbenchStore, (s) => s.theme);
+}
+
+export function useWsConnected(): boolean {
+  return useStoreSelector(workbenchStore, (s) => s.wsConnected);
+}
+
+export function useAccounts(): AccountSummary[] {
+  return useStoreSelector(workbenchStore, (s) => s.accounts);
+}
+
+export function useActiveAccount(): AccountSummary | null {
+  return useStoreSelector(workbenchStore, (s) => s.accounts.find((a) => a.isActive) ?? s.accounts[0] ?? null);
+}
+
+export function useRuntimes(): RuntimeInstance[] {
+  return useStoreSelector(workbenchStore, (s) => s.runtimes);
+}
+
+export function useSelectedRuntimeId(): string | null {
+  return useStoreSelector(workbenchStore, (s) => s.selectedRuntimeId);
+}
+
+export function useSelectedRuntime(): RuntimeInstance | null {
+  return useStoreSelector(
+    workbenchStore,
+    (s) => s.runtimes.find((r) => r.id === s.selectedRuntimeId) ?? null,
+  );
+}
+
+export function useRuntimeTelemetry(runtimeId: string | null): TelemetrySnapshot[] {
+  return useStoreSelector(workbenchStore, (s) =>
+    runtimeId ? (s.telemetryByRuntime[runtimeId] ?? EMPTY_TELEMETRY) : EMPTY_TELEMETRY,
+  );
+}
+
+export function useRuntimeKeepAlive(runtimeId: string): boolean {
+  return useStoreSelector(workbenchStore, (s) => {
+    const list = s.telemetryByRuntime[runtimeId];
+    return Boolean(list && list.length > 0 && list[list.length - 1].keepAliveActive);
+  });
+}
+
+export function useTransfers(): TransferTask[] {
+  return useStoreSelector(workbenchStore, (s) => s.transfers);
+}
+
+export function useToasts(): ToastMessage[] {
+  return useStoreSelector(workbenchStore, (s) => s.toasts);
+}
+
+export function useSettings(): AppSettings | null {
+  return useStoreSelector(workbenchStore, (s) => s.settings);
+}
+
+export function useDriveCredentials(): DriveCredentialSummary[] {
+  return useStoreSelector(workbenchStore, (s) => s.driveCredentials);
+}
+
+export function useLedgerSummary(): LedgerSummary | null {
+  return useStoreSelector(workbenchStore, (s) => s.ledgerSummary);
+}
+
+export function useQueueProgress() {
+  return useStoreSelector(workbenchStore, (s) => s.queueProgress);
+}
+
+export function usePendingDriveAuth(): PendingDriveAuth | null {
+  return useStoreSelector(workbenchStore, (s) => s.pendingDriveAuth);
+}
+
+export function usePreemptedNotice(): PreemptedRuntimeNotice | null {
+  return useStoreSelector(workbenchStore, (s) => s.preemptedNotice);
+}
+
+export function useRelaunchingPreempted(): boolean {
+  return useStoreSelector(workbenchStore, (s) => s.relaunchingPreempted);
+}
+
+export function useRefreshingCcu(): boolean {
+  return useStoreSelector(workbenchStore, (s) => s.refreshingCcu);
+}
+
+export function useCodexStatus(): CodexIntegrationStatus | null {
+  return useStoreSelector(workbenchStore, (s) => s.codexStatus);
+}
+
+export function useCapyStatus(): CapyIntegrationStatus | null {
+  return useStoreSelector(workbenchStore, (s) => s.capyStatus);
+}

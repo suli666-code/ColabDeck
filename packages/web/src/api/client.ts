@@ -3,6 +3,7 @@ import type {
   AccountSummary,
   ApiErrorPayload,
   AppSettings,
+  CapyIntegrationStatus,
   CodexIntegrationStatus,
   DriveChannel,
   DriveCredentialSummary,
@@ -382,6 +383,14 @@ export const api = {
   getCodexStatus: () => request<{ status: CodexIntegrationStatus }>('/api/codex/status'),
   syncCodex: (params: { exePath?: string; bridgePath?: string; nodeCommand?: string } = {}) =>
     request<{ status: CodexIntegrationStatus }>('/api/codex/sync', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+
+  // Capy Integration
+  getCapyStatus: () => request<{ status: CapyIntegrationStatus }>('/api/capy/status'),
+  syncCapy: (params: { exePath?: string; bridgePath?: string; nodeCommand?: string } = {}) =>
+    request<{ status: CapyIntegrationStatus }>('/api/capy/sync', {
       method: 'POST',
       body: JSON.stringify(params),
     }),

@@ -10,24 +10,49 @@ import {
   Thermometer,
   Zap,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
-import {
-  Area,
-  AreaChart,
-  ResponsiveContainer,
-  Tooltip,
-  YAxis,
-} from 'recharts';
+import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import { useColabDeck } from '../api/ColabDeckContext';
+import {
+  pushToast,
+  useRuntimeTelemetry,
+  useSelectedRuntime,
+} from '../store/workbenchStore';
+import { GlassTelemetryChart } from '../ui/GlassCharts';
+import { handleLiquidPointerMove } from '../ui/liquidSheen';
+
+const LiquidMeter: React.FC<{
+  label: React.ReactNode;
+  valueText: string;
+  pct: number;
+  gradientClass: string;
+  accentColorClass?: string;
+}> = ({ label, valueText, pct, gradientClass, accentColorClass = 'text-[var(--text-primary)]' }) => (
+  <div>
+    <div className="mb-2 flex items-center justify-between text-[13.5px]">
+      <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+        {label}
+      </span>
+      <span className={`font-mono text-[13px] font-semibold ${accentColorClass}`}>
+        {valueText}
+      </span>
+    </div>
+    <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--divider)] shadow-[inset_0_1px_2px_rgba(0,0,0,0.18)]">
+      <div
+        className={`h-full rounded-full shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] transition-all duration-300 ease-out ${gradientClass}`}
+        style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
+      />
+    </div>
+  </div>
+);
 
 export const MonitorSidebar: React.FC = () => {
-  const { selectedRuntime, telemetryByRuntime, pushToast } = useColabDeck();
+  const selectedRuntime = useSelectedRuntime();
+  const runtimeId = selectedRuntime?.id ?? null;
+  const liveTicks = useRuntimeTelemetry(runtimeId);
+
   const [history, setHistory] = useState<TelemetrySnapshot[]>([]);
   const [latest, setLatest] = useState<TelemetrySnapshot | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const runtimeId = selectedRuntime?.id ?? null;
 
   useEffect(() => {
     if (!runtimeId) {
@@ -35,29 +60,33 @@ export const MonitorSidebar: React.FC = () => {
       setLatest(null);
       return;
     }
+    if (selectedRuntime?.status !== 'connected') {
+      return;
+    }
+    let cancelled = false;
     void api
       .getTelemetry(runtimeId, true)
       .then((res) => {
+        if (cancelled) return;
         setLatest(res.latest);
         setHistory(res.history);
       })
       .catch(() => undefined);
-  }, [runtimeId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeId, selectedRuntime?.status]);
 
   useEffect(() => {
-    if (!runtimeId) return;
-    const ticks = telemetryByRuntime[runtimeId];
-    if (ticks && ticks.length > 0) {
-      setHistory((prev) => {
-        const merged = [
-          ...prev,
-          ...ticks.filter((t) => !prev.some((p) => p.timestamp === t.timestamp)),
-        ];
-        return merged.slice(-60);
-      });
-      setLatest(ticks[ticks.length - 1]);
-    }
-  }, [runtimeId, telemetryByRuntime]);
+    if (!runtimeId || liveTicks.length === 0) return;
+    setHistory((prev) => {
+      const seen = new Set(prev.map((p) => p.timestamp));
+      const added = liveTicks.filter((t) => !seen.has(t.timestamp));
+      if (added.length === 0) return prev;
+      return [...prev, ...added].slice(-60);
+    });
+    setLatest(liveTicks[liveTicks.length - 1]);
+  }, [runtimeId, liveTicks]);
 
   const handleSample = async () => {
     if (!runtimeId) return;
@@ -101,24 +130,28 @@ export const MonitorSidebar: React.FC = () => {
       ? Math.min(100, Math.round((primaryGpu.memoryUsedMb / primaryGpu.memoryTotalMb) * 100))
       : 0;
 
-  const chartData = history.map((snap) => {
-    const gpu = snap.gpus[0];
-    return {
-      time: new Date(snap.timestamp).toLocaleTimeString('zh-CN', { hour12: false }),
-      gpuUtil: gpu?.utilizationGpuPct ?? 0,
-      vramPct:
-        gpu && gpu.memoryTotalMb > 0
-          ? Number(((gpu.memoryUsedMb / gpu.memoryTotalMb) * 100).toFixed(1))
-          : 0,
-    };
-  });
+  const chartData = useMemo(
+    () =>
+      history.map((snap) => {
+        const gpu = snap.gpus[0];
+        return {
+          time: new Date(snap.timestamp).toLocaleTimeString('zh-CN', { hour12: false }),
+          gpuUtil: gpu?.utilizationGpuPct ?? 0,
+          vramPct:
+            gpu && gpu.memoryTotalMb > 0
+              ? Number(((gpu.memoryUsedMb / gpu.memoryTotalMb) * 100).toFixed(1))
+              : 0,
+        };
+      }),
+    [history],
+  );
 
   return (
-    <aside className="fs-panel flex h-full w-full flex-col overflow-hidden text-sm">
-      <div className="fs-header flex h-10 shrink-0 items-center justify-between px-3.5">
-        <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-          <Activity className="h-4 w-4 text-blue-600" />
-          <span>硬件与进程监控</span>
+    <aside className="glass-island flex h-full w-full flex-col overflow-hidden rounded-[24px]">
+      <div className="glass-header flex h-[46px] shrink-0 items-center justify-between px-4">
+        <div className="flex items-center gap-2 text-[15px] font-semibold text-[var(--text-primary)]">
+          <Activity className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
+          <span>硬件遥测</span>
         </div>
         {selectedRuntime && (
           <button
@@ -126,216 +159,174 @@ export const MonitorSidebar: React.FC = () => {
             disabled={busy}
             onClick={() => void handleSample()}
             title="立即刷新遥测"
-            className="rounded p-1.5 text-slate-600 hover:bg-slate-200 hover:text-slate-900"
+            className="rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-[17px] w-[17px] ${busy ? 'animate-spin' : ''}`} />
           </button>
         )}
       </div>
 
       {!selectedRuntime ? (
-        <div className="flex flex-1 items-center justify-center bg-white p-4 text-center text-sm text-slate-500">
-          未选中运行实例
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[14.5px] text-[var(--text-muted)]">
+          <Cpu className="h-9 w-9 opacity-35" />
+          <span>未选中运行实例</span>
         </div>
       ) : (
-        <div className="flex-1 space-y-3 overflow-y-auto bg-[#f8fafc] p-3">
+        <div className="flex-1 space-y-3 overflow-y-auto p-3">
           {/* Runtime Identity */}
-          <div className="rounded-md border border-slate-200 bg-white px-3 py-2.5 shadow-2xs">
-            <div className="flex items-center justify-between">
-              <span className="text-[15px] font-bold text-slate-900">{selectedRuntime.accelerator}</span>
-              <span className="rounded border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-xs font-medium text-slate-700">
+          <div
+            onPointerMove={handleLiquidPointerMove}
+            className="glass-card liquid-sheen rounded-2xl p-3.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[19px] font-bold tracking-tight text-[var(--text-primary)]">
+                {selectedRuntime.accelerator}
+              </span>
+              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface-2)] px-2.5 py-0.5 font-mono text-[12px] font-semibold text-[var(--text-secondary)]">
                 {selectedRuntime.shape === 'SHAPE_HIGHMEM' ? 'HIGH-RAM' : 'STD'}
               </span>
             </div>
-            <div className="mt-1 truncate font-mono text-xs text-slate-600">
+            <div className="mt-1 truncate font-mono text-[12.5px] text-[var(--text-muted)]">
               {selectedRuntime.endpoint}
             </div>
-            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <div className="mt-3 flex flex-wrap items-center gap-2">
               <span
-                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-medium ${
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] font-medium ${
                   latest?.keepAliveActive
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                    : 'border-slate-200 bg-slate-100 text-slate-600'
+                    ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
+                    : 'bg-[var(--glass-surface-2)] text-[var(--text-muted)]'
                 }`}
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
-                {latest?.keepAliveActive ? '智能保活中（训练活跃）' : '空闲待机（不额外续命）'}
+                {latest?.keepAliveActive ? '智能保活中' : '空闲待机'}
               </span>
               <span
-                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-medium ${
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] font-medium ${
                   selectedRuntime.driveMounted
-                    ? 'border-blue-200 bg-blue-50 text-blue-700'
-                    : 'border-slate-200 bg-slate-100 text-slate-600'
+                    ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                    : 'bg-[var(--glass-surface-2)] text-[var(--text-muted)]'
                 }`}
               >
                 <HardDrive className="h-3.5 w-3.5" />
                 {selectedRuntime.driveMounted
-                  ? selectedRuntime.driveMountMethod === 'rclone' || selectedRuntime.driveMountMethod === 'ocamlfuse'
-                    ? `工作区已自动挂载 (${selectedRuntime.driveMountMethod})`
-                    : '工作区已挂载 (/content/workspace)'
-                  : '云盘挂载中 / 未挂载'}
+                  ? selectedRuntime.driveMountMethod
+                    ? `云盘 (${selectedRuntime.driveMountMethod})`
+                    : '工作区已挂载'
+                  : '云盘未挂载'}
               </span>
             </div>
           </div>
 
-          {/* System RAM & Disk */}
-          <div className="space-y-2.5 rounded-md border border-slate-200 bg-white p-3 shadow-2xs">
-            <div>
-              <div className="mb-1.5 flex justify-between text-[13px]">
-                <span className="font-medium text-slate-700">内存 (RAM)</span>
-                <span className="font-mono font-semibold text-slate-900">
-                  {latest
-                    ? `${(latest.ramUsedMb / 1024).toFixed(1)} / ${(latest.ramTotalMb / 1024).toFixed(1)} GB (${ramPct}%)`
-                    : '--'}
-                </span>
-              </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                <div className="h-full bg-purple-500 transition-all" style={{ width: `${ramPct}%` }} />
-              </div>
-            </div>
-
-            <div>
-              <div className="mb-1.5 flex justify-between text-[13px]">
-                <span className="flex items-center gap-1 font-medium text-slate-700">
-                  <HardDrive className="h-3.5 w-3.5" />
-                  SSD (/content)
-                </span>
-                <span className="font-mono font-semibold text-slate-900">
-                  {latest ? `${latest.diskUsedGb} / ${latest.diskTotalGb} GB (${diskPct}%)` : '--'}
-                </span>
-              </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                <div className="h-full bg-cyan-500 transition-all" style={{ width: `${diskPct}%` }} />
-              </div>
-            </div>
-          </div>
-
           {/* GPU Metrics */}
-          <div className="space-y-2.5 rounded-md border border-slate-200 bg-white p-3 shadow-2xs">
-            <div className="flex items-center justify-between text-[13px]">
-              <span className="flex items-center gap-1.5 font-semibold text-slate-900">
-                <Cpu className="h-4 w-4 text-blue-600" />
-                {primaryGpu ? primaryGpu.name : '无独立 GPU (CPU 模式)'}
+          <div className="glass-card space-y-3 rounded-2xl p-3.5">
+            <div className="flex items-center gap-2 text-[14.5px] font-semibold text-[var(--text-primary)]">
+              <Cpu className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
+              <span className="truncate">
+                {primaryGpu ? primaryGpu.name : 'CPU 模式（无独立 GPU）'}
               </span>
             </div>
 
             {primaryGpu && (
               <>
-                <div>
-                  <div className="mb-1.5 flex justify-between text-[13px]">
-                    <span className="font-medium text-slate-700">GPU 计算负载</span>
-                    <span className="font-mono font-semibold text-blue-700">{primaryGpu.utilizationGpuPct}%</span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                    <div
-                      className="h-full bg-blue-600 transition-all"
-                      style={{ width: `${primaryGpu.utilizationGpuPct}%` }}
-                    />
-                  </div>
-                </div>
+                <LiquidMeter
+                  label="计算负载"
+                  valueText={`${primaryGpu.utilizationGpuPct}%`}
+                  pct={primaryGpu.utilizationGpuPct}
+                  gradientClass="bg-gradient-to-r from-sky-400 to-blue-500"
+                  accentColorClass="text-[var(--accent-primary)]"
+                />
 
-                <div>
-                  <div className="mb-1.5 flex justify-between text-[13px]">
-                    <span className="font-medium text-slate-700">显存 (VRAM)</span>
-                    <span className="font-mono font-semibold text-emerald-700">
-                      {(primaryGpu.memoryUsedMb / 1024).toFixed(1)} /{' '}
-                      {(primaryGpu.memoryTotalMb / 1024).toFixed(0)} GB ({vramPct}%)
-                    </span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                    <div
-                      className="h-full bg-emerald-600 transition-all"
-                      style={{ width: `${vramPct}%` }}
-                    />
-                  </div>
-                </div>
+                <LiquidMeter
+                  label="显存 (VRAM)"
+                  valueText={`${(primaryGpu.memoryUsedMb / 1024).toFixed(1)} / ${(primaryGpu.memoryTotalMb / 1024).toFixed(0)} GB`}
+                  pct={vramPct}
+                  gradientClass="bg-gradient-to-r from-emerald-400 to-teal-500"
+                  accentColorClass="text-[var(--accent-emerald)]"
+                />
 
-                <div className="grid grid-cols-3 gap-1.5 pt-1 text-center font-mono text-xs font-semibold">
-                  <div className="rounded border border-slate-200 bg-slate-50 py-1.5 text-amber-700">
-                    <Thermometer className="mx-auto mb-0.5 h-3.5 w-3.5" />
+                <div className="grid grid-cols-3 gap-2 pt-0.5 text-center font-mono text-[13.5px] font-semibold">
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--input-bg)] py-2 text-[var(--accent-amber)]">
+                    <Thermometer className="mx-auto mb-0.5 h-4 w-4 opacity-85" />
                     {primaryGpu.temperatureC}°C
                   </div>
-                  <div className="rounded border border-slate-200 bg-slate-50 py-1.5 text-purple-700">
-                    <Zap className="mx-auto mb-0.5 h-3.5 w-3.5" />
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--input-bg)] py-2 text-[var(--accent-violet)]">
+                    <Zap className="mx-auto mb-0.5 h-4 w-4 opacity-85" />
                     {primaryGpu.powerDrawW}W
                   </div>
-                  <div className="rounded border border-slate-200 bg-slate-50 py-1.5 text-cyan-700">
-                    <span className="block text-[11px] font-normal text-slate-500">SM</span>
-                    {primaryGpu.clockSmMhz}MHz
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--input-bg)] py-2 text-[var(--accent-primary)]">
+                    <span className="block text-[11px] font-normal text-[var(--text-muted)]">SM</span>
+                    {primaryGpu.clockSmMhz}
                   </div>
                 </div>
               </>
             )}
 
-            {/* Mini Live Sparkline */}
-            {chartData.length > 0 && (
-              <div className="h-28 w-full pt-1">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={chartData}>
-                    <YAxis domain={[0, 100]} hide />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#ffffff',
-                        borderColor: '#cbd5e1',
-                        color: '#0f172a',
-                        fontSize: '12px',
-                        padding: '6px 10px',
-                        borderRadius: '6px',
-                      }}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="gpuUtil"
-                      name="GPU%"
-                      stroke="#2563eb"
-                      fill="#2563eb"
-                      fillOpacity={0.2}
-                      isAnimationActive={false}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="vramPct"
-                      name="VRAM%"
-                      stroke="#059669"
-                      fill="#059669"
-                      fillOpacity={0.15}
-                      isAnimationActive={false}
-                    />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
-            )}
+            <GlassTelemetryChart data={chartData} height={116} />
+          </div>
+
+          {/* System RAM & Disk */}
+          <div className="glass-card space-y-3 rounded-2xl p-3.5">
+            <LiquidMeter
+              label="内存 (RAM)"
+              valueText={
+                latest
+                  ? `${(latest.ramUsedMb / 1024).toFixed(1)} / ${(latest.ramTotalMb / 1024).toFixed(1)} GB`
+                  : '--'
+              }
+              pct={ramPct}
+              gradientClass="bg-gradient-to-r from-violet-400 to-indigo-500"
+            />
+            <LiquidMeter
+              label={
+                <>
+                  <HardDrive className="h-4 w-4" />
+                  SSD (/content)
+                </>
+              }
+              valueText={latest ? `${latest.diskUsedGb} / ${latest.diskTotalGb} GB` : '--'}
+              pct={diskPct}
+              gradientClass="bg-gradient-to-r from-cyan-400 to-sky-500"
+            />
           </div>
 
           {/* CUDA Processes */}
-          <div className="rounded-md border border-slate-200 bg-white shadow-2xs">
-            <div className="border-b border-slate-200 bg-slate-50 px-3 py-2 text-[13px] font-semibold text-slate-800">
+          <div className="glass-card overflow-hidden rounded-2xl">
+            <div className="glass-header px-3.5 py-2.5 text-[13.5px] font-semibold text-[var(--text-secondary)]">
               占卡 CUDA 进程 ({latest?.processes.length ?? 0})
             </div>
-            <div className="divide-y divide-slate-200">
+            <div className="divide-y divide-[var(--divider)]">
               {(latest?.processes ?? []).map((proc) => (
-                <div key={proc.pid} className="flex items-center justify-between gap-2 px-3 py-2 text-[13px]">
+                <div
+                  key={proc.pid}
+                  className="group flex items-center justify-between gap-2 px-3.5 py-2.5 text-[13.5px] transition-colors hover:bg-[var(--row-hover)]"
+                >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-slate-600">{proc.pid}</span>
-                      <span className="truncate font-semibold text-slate-900">{proc.processName}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[12.5px] text-[var(--text-muted)]">
+                        {proc.pid}
+                      </span>
+                      <span className="truncate font-semibold text-[var(--text-primary)]">
+                        {proc.processName}
+                      </span>
                     </div>
-                    <div className="truncate font-mono text-xs text-slate-600">{proc.command}</div>
+                    <div className="truncate font-mono text-[12px] text-[var(--text-muted)]">
+                      {proc.command}
+                    </div>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <span className="font-mono text-xs font-semibold text-emerald-700">
+                    <span className="font-mono text-[12.5px] font-semibold text-[var(--accent-emerald)]">
                       {proc.usedMemoryMb}M
                     </span>
                     {proc.protected ? (
-                      <Lock className="h-3.5 w-3.5 text-slate-500" />
+                      <Lock className="h-4 w-4 text-[var(--text-muted)]" />
                     ) : (
-                      <>
+                      <div className="flex items-center gap-1 opacity-80 transition group-hover:opacity-100">
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => void handleKill(proc.pid, 'SIGTERM')}
-                          className="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 hover:bg-amber-200"
+                          className="rounded-lg bg-[var(--accent-amber-soft)] px-2 py-1 text-[12px] font-semibold text-[var(--accent-amber)] transition hover:brightness-110"
                         >
                           TERM
                         </button>
@@ -344,17 +335,19 @@ export const MonitorSidebar: React.FC = () => {
                           disabled={busy}
                           onClick={() => void handleKill(proc.pid, 'SIGKILL')}
                           title="SIGKILL 强杀"
-                          className="rounded bg-rose-100 p-1 text-rose-700 hover:bg-rose-200"
+                          className="rounded-lg bg-[var(--accent-rose-soft)] p-1.5 text-[var(--accent-rose)] transition hover:brightness-110"
                         >
                           <Skull className="h-3.5 w-3.5" />
                         </button>
-                      </>
+                      </div>
                     )}
                   </div>
                 </div>
               ))}
               {(!latest || latest.processes.length === 0) && (
-                <div className="py-5 text-center text-[13px] text-slate-500">暂无占卡进程</div>
+                <div className="py-6 text-center text-[13.5px] text-[var(--text-muted)]">
+                  暂无占卡进程
+                </div>
               )}
             </div>
           </div>

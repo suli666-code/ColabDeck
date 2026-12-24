@@ -127,3 +127,9 @@ export const CodexSyncSchema = z.object({
   bridgePath: z.string().min(1).max(2048).optional(),
   nodeCommand: z.string().min(1).max(2048).optional(),
 });
+
+export const CapySyncSchema = z.object({
+  exePath: z.string().min(1).max(2048).optional(),
+  bridgePath: z.string().min(1).max(2048).optional(),
+  nodeCommand: z.string().min(1).max(2048).optional(),
+});

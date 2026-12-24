@@ -45,8 +45,12 @@ export class RuntimeService {
   private backgroundEnabled = false;
   private readonly missingRuntimes = new Map<string, { firstSeen: number; lastSeen: number; count: number }>();
   private readonly verificationInFlight = new Map<string, Promise<void>>();
+  private readonly disconnectInFlight = new Map<string, Promise<void>>();
 
-  private onBeforeDisconnectHook?: (runtimeId: string) => Promise<void>;
+  private onBeforeDisconnectHook?: (
+    runtimeId: string,
+    info?: { driveMounted: boolean; driveMountMethod?: DriveMountMethod },
+  ) => Promise<void>;
   private onTokenRefreshedHook?: (runtimeId: string) => Promise<void>;
   private onRuntimeReadyHook?: (runtime: RuntimeInstance) => void;
 
@@ -103,7 +107,10 @@ export class RuntimeService {
   }
 
   setLifecycleHooks(hooks: {
-    onBeforeDisconnect?: (runtimeId: string) => Promise<void>;
+    onBeforeDisconnect?: (
+      runtimeId: string,
+      info?: { driveMounted: boolean; driveMountMethod?: DriveMountMethod },
+    ) => Promise<void>;
     onTokenRefreshed?: (runtimeId: string) => Promise<void>;
     onRuntimeReady?: (runtime: RuntimeInstance) => void;
   }): void {
@@ -559,6 +566,11 @@ export class RuntimeService {
   }
 
   async disconnectRuntime(runtimeId: string, stopReason = 'manual_release'): Promise<void> {
+    const existing = this.disconnectInFlight.get(runtimeId);
+    if (existing) {
+      return existing;
+    }
+
     const managed = this.managedRuntimes.get(runtimeId);
     const external = this.externalRuntimes.get(runtimeId);
     const target = managed ?? external;
@@ -566,50 +578,71 @@ export class RuntimeService {
       throw new ColabApiError('RUNTIME_NOT_FOUND', `Runtime ${runtimeId} not found`, 404);
     }
 
-    target.status = 'releasing';
-    this.missingRuntimes.delete(runtimeId);
-    this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
+    const task = (async () => {
+      target.status = 'releasing';
+      this.missingRuntimes.delete(runtimeId);
+      this.refresher.cancel(runtimeId);
+      this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
 
-    await this.onBeforeDisconnectHook?.(runtimeId).catch(() => undefined);
-    this.refresher.cancel(runtimeId);
+      await this.onBeforeDisconnectHook?.(runtimeId, {
+        driveMounted: target.driveMounted,
+        driveMountMethod: target.driveMountMethod,
+      }).catch(() => undefined);
 
-    const adapter = this.getAdapter();
-    const auth = this.getRuntimeProxyAuth(runtimeId);
-    const proxyToken = auth?.proxyToken ?? this.db.getRuntimeProxyToken(runtimeId);
-    try {
-      await adapter.deleteRuntime(
-        target.accountId,
-        target.id,
-        proxyToken ? { baseUrl: target.baseUrl, proxyToken } : undefined,
-      );
-    } catch (err) {
-      if (!(err instanceof ColabApiError && err.code === 'RUNTIME_NOT_FOUND')) {
-        target.status = 'connected';
-        this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
-        throw err;
+      const adapter = this.getAdapter();
+      const auth = this.getRuntimeProxyAuth(runtimeId);
+      const proxyToken = auth?.proxyToken ?? this.db.getRuntimeProxyToken(runtimeId);
+      try {
+        await adapter.deleteRuntime(
+          target.accountId,
+          target.id,
+          proxyToken ? { baseUrl: target.baseUrl, proxyToken } : undefined,
+        );
+      } catch (err) {
+        if (!(err instanceof ColabApiError && err.code === 'RUNTIME_NOT_FOUND')) {
+          target.status = 'connected';
+          this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
+          throw err;
+        }
       }
-    }
-    await adapter.onRuntimeDisconnected?.(runtimeId).catch(() => undefined);
+      await adapter.onRuntimeDisconnected?.(runtimeId).catch(() => undefined);
 
-    if (managed) {
-      this.managedRuntimes.delete(runtimeId);
-      this.db.deleteManagedRuntime(runtimeId);
-    }
-    if (external) {
-      this.externalRuntimes.delete(runtimeId);
-      this.externalProxyTokens.delete(runtimeId);
-    }
+      if (managed) {
+        this.managedRuntimes.delete(runtimeId);
+        this.db.deleteManagedRuntime(runtimeId);
+      }
+      if (external) {
+        this.externalRuntimes.delete(runtimeId);
+        this.externalProxyTokens.delete(runtimeId);
+      }
 
-    const updatedAcct = await this.ccuPoller.refreshAccountNow(target.accountId).catch(() => null);
-    if (managed) {
-      this.ledger.endSession({
-        runtimeId,
-        endCcu: updatedAcct?.ccu?.paidComputeUnitsBalance ?? null,
-        stopReason,
-      });
-    }
+      if (managed) {
+        this.ledger.endSession({
+          runtimeId,
+          endCcu: null,
+          stopReason,
+        });
+      }
 
-    this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
+      this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
+
+      void this.ccuPoller
+        .refreshAccountNow(target.accountId)
+        .then((updatedAcct) => {
+          const endCcu = updatedAcct?.ccu?.paidComputeUnitsBalance;
+          if (managed && typeof endCcu === 'number' && Number.isFinite(endCcu)) {
+            this.ledger.reconcileEndedSessionCcu?.(runtimeId, endCcu);
+          }
+        })
+        .catch(() => undefined);
+    })();
+
+    this.disconnectInFlight.set(runtimeId, task);
+    try {
+      await task;
+    } finally {
+      this.disconnectInFlight.delete(runtimeId);
+    }
   }
 
   async handleRuntimePreempted(
@@ -623,18 +656,20 @@ export class RuntimeService {
     target.status = 'terminated';
     this.missingRuntimes.delete(runtimeId);
 
-    await this.onBeforeDisconnectHook?.(runtimeId).catch(() => undefined);
     this.refresher.cancel(runtimeId);
+    await this.onBeforeDisconnectHook?.(runtimeId, {
+      driveMounted: target.driveMounted,
+      driveMountMethod: target.driveMountMethod,
+    }).catch(() => undefined);
     await this.getAdapter().onRuntimeDisconnected?.(runtimeId).catch(() => undefined);
 
     if (managed) {
       this.managedRuntimes.delete(runtimeId);
       this.db.deleteManagedRuntime(runtimeId);
 
-      const updatedAcct = await this.ccuPoller.refreshAccountNow(managed.accountId).catch(() => null);
       this.ledger.endSession({
         runtimeId,
-        endCcu: updatedAcct?.ccu?.paidComputeUnitsBalance ?? null,
+        endCcu: null,
         stopReason: 'preempted',
       });
     } else if (external) {
@@ -660,6 +695,18 @@ export class RuntimeService {
 
     this.eventBus.emit({ type: 'runtimes.updated', runtimes: this.getAllRuntimes() });
     this.eventBus.emit({ type: 'runtime.preempted', notice });
+
+    if (managed) {
+      void this.ccuPoller
+        .refreshAccountNow(managed.accountId)
+        .then((updatedAcct) => {
+          const endCcu = updatedAcct?.ccu?.paidComputeUnitsBalance;
+          if (typeof endCcu === 'number' && Number.isFinite(endCcu)) {
+            this.ledger.reconcileEndedSessionCcu?.(runtimeId, endCcu);
+          }
+        })
+        .catch(() => undefined);
+    }
   }
 
   setDriveMounted(

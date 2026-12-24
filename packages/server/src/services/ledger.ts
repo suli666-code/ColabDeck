@@ -9,6 +9,19 @@ import {
 import type { ColabDeckDb } from '../db/sqlite.js';
 import type { EventBus } from './event-bus.js';
 
+function formatLocalMonth(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+function formatLocalDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export class LedgerService {
   private readonly db: ColabDeckDb;
   private readonly eventBus: EventBus;
@@ -83,45 +96,86 @@ export class LedgerService {
     this.eventBus.emit({ type: 'ledger.updated', summary: this.getSummary() });
   }
 
+  reconcileEndedSessionCcu(runtimeId: string, endCcu: number): void {
+    if (!Number.isFinite(endCcu)) return;
+    const ended = this.db.getLatestEndedSessionForRuntime(runtimeId);
+    if (!ended) return;
+
+    let consumedCcu = ended.consumedCcu;
+    if (ended.startCcu > endCcu) {
+      const delta = ended.startCcu - endCcu;
+      if (delta > 0.005) {
+        consumedCcu = Number(delta.toFixed(4));
+      }
+    }
+
+    this.db.updateEndedSessionCcu({
+      id: ended.id,
+      endCcu,
+      consumedCcu,
+    });
+    this.eventBus.emit({ type: 'ledger.updated', summary: this.getSummary() });
+  }
+
   listSessions(limit = 200): UsageSession[] {
     return this.db.listUsageSessions(limit);
   }
 
   getSummary(month?: string): LedgerSummary {
-    const targetMonth = month || new Date().toISOString().slice(0, 7);
+    const targetMonth = month || formatLocalMonth(new Date());
     const sessions = this.db.listUsageSessions(1000);
-    const inMonth = sessions.filter((s) => s.startedAt.startsWith(targetMonth));
+    const inMonth = sessions.filter((s) => {
+      const startMs = Date.parse(s.startedAt);
+      if (Number.isNaN(startMs)) return s.startedAt.startsWith(targetMonth);
+      return formatLocalMonth(new Date(startMs)) === targetMonth;
+    });
 
     let totalConsumedCcu = 0;
-    const byAccelerator: LedgerSummary['byAccelerator'] = {};
+    const rawByAccelerator = new Map<string, { hours: number; ccu: number; sessions: number }>();
     const dailyMap = new Map<string, { ccu: number; hours: number }>();
 
     for (const sess of inMonth) {
+      const startMs = Date.parse(sess.startedAt);
       const endMs = sess.endedAt ? Date.parse(sess.endedAt) : Date.now();
-      const hours = Math.max(0, (endMs - Date.parse(sess.startedAt)) / 3600_000);
+      const hours = Number.isNaN(startMs) ? 0 : Math.max(0, (endMs - startMs) / 3600_000);
       const ccu =
         sess.endedAt !== null
           ? sess.consumedCcu
-          : Number((hours * (REFERENCE_CCU_RATES[sess.accelerator] ?? 1.0)).toFixed(4));
+          : hours * (REFERENCE_CCU_RATES[sess.accelerator] ?? 1.0);
 
       totalConsumedCcu += ccu;
 
-      const accStats = byAccelerator[sess.accelerator] ?? { hours: 0, ccu: 0, sessions: 0 };
-      accStats.hours = Number((accStats.hours + hours).toFixed(2));
-      accStats.ccu = Number((accStats.ccu + ccu).toFixed(2));
+      const accStats = rawByAccelerator.get(sess.accelerator) ?? { hours: 0, ccu: 0, sessions: 0 };
+      accStats.hours += hours;
+      accStats.ccu += ccu;
       accStats.sessions += 1;
-      byAccelerator[sess.accelerator] = accStats;
+      rawByAccelerator.set(sess.accelerator, accStats);
 
-      const dateKey = sess.startedAt.slice(0, 10);
+      const dateKey = Number.isNaN(startMs)
+        ? sess.startedAt.slice(0, 10)
+        : formatLocalDate(new Date(startMs));
       const dayStats = dailyMap.get(dateKey) ?? { ccu: 0, hours: 0 };
-      dayStats.ccu = Number((dayStats.ccu + ccu).toFixed(2));
-      dayStats.hours = Number((dayStats.hours + hours).toFixed(2));
+      dayStats.ccu += ccu;
+      dayStats.hours += hours;
       dailyMap.set(dateKey, dayStats);
+    }
+
+    const byAccelerator: LedgerSummary['byAccelerator'] = {};
+    for (const [acc, stats] of rawByAccelerator.entries()) {
+      byAccelerator[acc] = {
+        hours: Number(stats.hours.toFixed(2)),
+        ccu: Number(stats.ccu.toFixed(2)),
+        sessions: stats.sessions,
+      };
     }
 
     const dailySeries = Array.from(dailyMap.entries())
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([date, stats]) => ({ date, ccu: stats.ccu, hours: stats.hours }));
+      .map(([date, stats]) => ({
+        date,
+        ccu: Number(stats.ccu.toFixed(2)),
+        hours: Number(stats.hours.toFixed(2)),
+      }));
 
     // Colab credits can roll over, expire or be topped up independently of
     // this machine's session history. Always use the selected account's reading.

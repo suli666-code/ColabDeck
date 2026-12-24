@@ -4,9 +4,19 @@ import {
   type RuntimeVariant,
 } from '@colab-deck/shared';
 import { Cpu, Loader2, X } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { api } from '../api/client';
-import { useColabDeck } from '../api/ColabDeckContext';
+import {
+  pushToast,
+  setSelectedRuntimeId,
+  useAccounts,
+  useActiveAccount,
+  useQueueProgress,
+} from '../store/workbenchStore';
+import { GlassModal } from '../ui/GlassModal';
+import { GlassSelect } from '../ui/GlassSelect';
+import { GlassSwitch } from '../ui/GlassSwitch';
+import { handleLiquidPointerMove } from '../ui/liquidSheen';
 import { formatBalance } from './ccu';
 
 const ALL_ACCELERATORS: AcceleratorModel[] = ['A100', 'L4', 'T4', 'V5E1', 'V28', 'CPU'];
@@ -15,7 +25,9 @@ export const LaunchModal: React.FC<{ open: boolean; onClose: () => void }> = ({
   open,
   onClose,
 }) => {
-  const { accounts, activeAccount, queueProgress, setSelectedRuntimeId, pushToast } = useColabDeck();
+  const accounts = useAccounts();
+  const activeAccount = useActiveAccount();
+  const queueProgress = useQueueProgress();
 
   const [accountId, setAccountId] = useState<string>(activeAccount?.id || '');
   const [accelerator, setAccelerator] = useState<AcceleratorModel>('L4');
@@ -25,9 +37,17 @@ export const LaunchModal: React.FC<{ open: boolean; onClose: () => void }> = ({
   const [label, setLabel] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  if (!open) return null;
-
   const selectedAccountId = accountId || activeAccount?.id || '';
+
+  const accountOptions = useMemo(
+    () =>
+      accounts.map((a) => ({
+        value: a.id,
+        label: a.email,
+        sublabel: `${a.ccu?.subscriptionTier ?? 'NONE'} · ${formatBalance(a)}`,
+      })),
+    [accounts],
+  );
 
   const toggleFallback = (acc: AcceleratorModel) => {
     if (acc === accelerator) return;
@@ -68,149 +88,153 @@ export const LaunchModal: React.FC<{ open: boolean; onClose: () => void }> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-          <div className="flex items-center gap-2">
-            <Cpu className="h-5 w-5 text-blue-600" />
-            <div>
-              <h3 className="text-base font-semibold text-slate-900">高级开卡配置</h3>
-              <p className="text-[13px] text-slate-600">支持 High-MEM、库存降级链与排队重试</p>
-            </div>
+    <GlassModal open={open} onClose={onClose} maxWidthClass="max-w-xl">
+      <div className="glass-header flex items-center justify-between px-6 py-4">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]">
+            <Cpu className="h-5 w-5" />
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded p-1 text-slate-500 hover:bg-slate-200 hover:text-slate-900"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div>
+            <h3 className="text-[18px] font-bold text-[var(--text-primary)]">高级开卡配置</h3>
+            <p className="text-[13px] text-[var(--text-muted)]">
+              支持 High-MEM、库存降级链与自动排队重试
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)]"
+        >
+          <X className="h-[18px] w-[18px]" />
+        </button>
+      </div>
+
+      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 p-6 text-[14px]">
+        <div>
+          <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+            扣费账号
+          </label>
+          <GlassSelect
+            value={selectedAccountId}
+            onChange={setAccountId}
+            options={accountOptions}
+            placeholder="请选择 Google 账号"
+          />
         </div>
 
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3.5 text-sm">
-          <div>
-            <label className="mb-1 block font-medium text-slate-700">扣费账号</label>
-            <select
-              value={selectedAccountId}
-              onChange={(e) => setAccountId(e.target.value)}
-              className="w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
-            >
-              {accounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.email} ({a.ccu?.subscriptionTier ?? 'NONE'} ·{' '}
-                  {formatBalance(a)})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="mb-1 block font-medium text-slate-700">目标加速器卡型</label>
-            <div className="grid grid-cols-3 gap-2">
-              {ALL_ACCELERATORS.map((acc) => (
+        <div>
+          <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+            目标加速器卡型
+          </label>
+          <div className="grid grid-cols-3 gap-2.5">
+            {ALL_ACCELERATORS.map((acc) => {
+              const active = accelerator === acc;
+              return (
                 <button
                   key={acc}
                   type="button"
+                  onPointerMove={handleLiquidPointerMove}
                   onClick={() => {
                     setAccelerator(acc);
                     setFallbacks((prev) => prev.filter((item) => item !== acc));
                   }}
-                  className={`rounded border px-3 py-2 text-left transition ${
-                    accelerator === acc
-                      ? 'border-blue-600 bg-blue-50 text-blue-900'
-                      : 'border-slate-200 bg-slate-50 text-slate-800 hover:border-slate-400'
+                  className={`liquid-sheen rounded-2xl border px-3.5 py-2.5 text-left transition ${
+                    active
+                      ? 'border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] shadow-[var(--glass-highlight-sm)]'
+                      : 'glass-card-interactive'
                   }`}
                 >
-                  <div className="font-semibold">{acc}</div>
-                  <div className="text-xs text-slate-600">~{REFERENCE_CCU_RATES[acc]} CU/hr</div>
+                  <div className="text-[15px] font-bold text-[var(--text-primary)]">{acc}</div>
+                  <div className="font-mono text-[12px] text-[var(--text-muted)]">
+                    ~{REFERENCE_CCU_RATES[acc]} CU/hr
+                  </div>
                 </button>
-              ))}
+              );
+            })}
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+            库存不足降级链
+          </label>
+          <div className="flex flex-wrap gap-2">
+            {ALL_ACCELERATORS.filter((acc) => acc !== accelerator).map((acc) => {
+              const selected = fallbacks.includes(acc);
+              return (
+                <button
+                  key={acc}
+                  type="button"
+                  onClick={() => toggleFallback(acc)}
+                  className={`rounded-full px-3.5 py-1.5 text-[13px] font-semibold transition ${
+                    selected
+                      ? 'border border-[var(--accent-emerald)]/45 bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
+                      : 'glass-btn text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {selected ? `→ ${acc}` : acc}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <GlassSwitch
+            checked={highMem}
+            onChange={setHighMem}
+            label="High-MEM"
+            description="高内存规格"
+          />
+          <GlassSwitch
+            checked={retryOnUnavailable}
+            onChange={setRetryOnUnavailable}
+            label="排队重试"
+            description="无卡自动轮询"
+          />
+        </div>
+
+        <div>
+          <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+            备注名称（可选）
+          </label>
+          <input
+            type="text"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder={`例如：${accelerator} 训练`}
+            className="glass-input h-[42px] w-full rounded-2xl px-3.5 text-[14px]"
+          />
+        </div>
+
+        {submitting && queueProgress && (
+          <div className="rounded-2xl border border-[var(--accent-primary)]/35 bg-[var(--accent-primary-soft)] p-3.5 text-[13.5px] text-[var(--accent-primary)]">
+            <div className="flex items-center gap-2 font-medium">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              正在尝试申请 {queueProgress.state.activeCandidate}（第 {queueProgress.state.attempt} 轮）...
             </div>
           </div>
+        )}
 
-          <div>
-            <label className="mb-1 block font-medium text-slate-700">库存不足降级链</label>
-            <div className="flex flex-wrap gap-1.5">
-              {ALL_ACCELERATORS.filter((acc) => acc !== accelerator).map((acc) => {
-                const selected = fallbacks.includes(acc);
-                return (
-                  <button
-                    key={acc}
-                    type="button"
-                    onClick={() => toggleFallback(acc)}
-                    className={`rounded px-2.5 py-1 text-[13px] font-medium ${
-                      selected
-                        ? 'bg-emerald-100 text-emerald-800 ring-1 ring-emerald-400'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {selected ? `→ ${acc}` : acc}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="flex items-center gap-2 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-slate-800">
-              <input
-                type="checkbox"
-                checked={highMem}
-                onChange={(e) => setHighMem(e.target.checked)}
-              />
-              <span>High-MEM 高内存</span>
-            </label>
-
-            <label className="flex items-center gap-2 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-slate-800">
-              <input
-                type="checkbox"
-                checked={retryOnUnavailable}
-                onChange={(e) => setRetryOnUnavailable(e.target.checked)}
-              />
-              <span>无卡自动排队重试</span>
-            </label>
-          </div>
-
-          <div>
-            <label className="mb-1 block font-medium text-slate-700">备注名称（可选）</label>
-            <input
-              type="text"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder={`例如：${accelerator} 训练`}
-              className="w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
-            />
-          </div>
-
-          {submitting && queueProgress && (
-            <div className="rounded border border-blue-300 bg-blue-50 p-3 text-blue-800">
-              <div className="flex items-center gap-2 font-medium">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                正在尝试申请 {queueProgress.state.activeCandidate} (第{' '}
-                {queueProgress.state.attempt} 轮)...
-              </div>
-            </div>
-          )}
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded border border-slate-300 bg-white px-4 py-2 text-slate-700 hover:bg-slate-100"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-4 py-2 font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
-            >
-              {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-              {submitting ? '分配中...' : '立即连接'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <div className="flex justify-end gap-2.5 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="glass-btn h-[42px] rounded-full px-5 text-[14px] font-medium"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="glass-btn-primary inline-flex h-[42px] items-center gap-2 rounded-full px-6 text-[14px] font-semibold disabled:opacity-60"
+          >
+            {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+            {submitting ? '分配中...' : '立即连接'}
+          </button>
+        </div>
+      </form>
+    </GlassModal>
   );
 };

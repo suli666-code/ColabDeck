@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,76 +11,30 @@ import type {
   UsageSession,
 } from '@colab-deck/shared';
 import type { ServerConfig } from '../config.js';
+import { AccountsRepo, type AccountRow, type StoredOAuthTokens } from './accounts-repo.js';
 import { CredentialVault, maskSecret } from './crypto.js';
+import {
+  DriveCredentialsRepo,
+  type DriveCredentialRow,
+  type StoredDriveCredentialPayload,
+} from './drive-credentials-repo.js';
+import { LedgerRepo } from './ledger-repo.js';
+import { RuntimesRepo, type ManagedRuntimeRow } from './runtimes-repo.js';
+import { StatementCache } from './statement-cache.js';
 
-export interface StoredOAuthTokens {
-  accessToken: string;
-  refreshToken: string;
-  expiryDate: number;
-  tokenType?: string;
-  idToken?: string;
-}
+export type {
+  AccountRow,
+  DriveCredentialRow,
+  ManagedRuntimeRow,
+  StoredDriveCredentialPayload,
+  StoredOAuthTokens,
+};
 
 export interface StoredOAuthSecrets {
   colabClientId: string;
   colabClientSecret: string;
   driveClientId: string;
   driveClientSecret: string;
-}
-
-export interface StoredDriveCredentialPayload {
-  source: DriveCredentialSource;
-  remoteName: string;
-  rcloneSectionIni: string;
-  clientId?: string;
-  clientSecret?: string;
-  tokenJson?: string;
-  rootFolderId?: string;
-  teamDrive?: string;
-}
-
-export interface DriveCredentialRow {
-  id: string;
-  account_id: string | null;
-  source: DriveCredentialSource;
-  label: string;
-  drive_email: string | null;
-  remote_name: string;
-  has_custom_client: number;
-  is_default: number;
-  status: 'active' | 'error';
-  status_message: string | null;
-  encrypted_payload: string;
-  updated_at: string;
-}
-
-export interface AccountRow {
-  id: string;
-  email: string;
-  name: string;
-  avatar_url: string | null;
-  scopes_json: string;
-  encrypted_tokens: string;
-  status: AccountStatus;
-  status_message: string | null;
-  is_active: number;
-  last_ccu_json: string | null;
-  updated_at: string;
-}
-
-export interface ManagedRuntimeRow {
-  runtime_id: string;
-  account_id: string;
-  label: string;
-  variant: string;
-  accelerator: string;
-  shape: string;
-  endpoint: string;
-  base_url: string;
-  encrypted_proxy_token: string;
-  token_expiry: string;
-  drive_mounted: number;
-  created_at: string;
 }
 
 interface PersistedSettingsPayload {
@@ -94,6 +47,11 @@ interface PersistedSettingsPayload {
 export class ColabDeckDb {
   readonly db: DatabaseSync;
   readonly vault: CredentialVault;
+  readonly stmts: StatementCache;
+  readonly accountsRepo: AccountsRepo;
+  readonly runtimesRepo: RuntimesRepo;
+  readonly driveCredentialsRepo: DriveCredentialsRepo;
+  readonly ledgerRepo: LedgerRepo;
   private readonly config: ServerConfig;
 
   constructor(config: ServerConfig) {
@@ -102,12 +60,21 @@ export class ColabDeckDb {
     this.vault = new CredentialVault(config.masterKeyPath);
     this.db = new DatabaseSync(config.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA temp_store = MEMORY;');
     this.db.exec('PRAGMA foreign_keys = ON;');
+    this.stmts = new StatementCache(this.db);
+    this.accountsRepo = new AccountsRepo(this.db, this.stmts, this.vault);
+    this.runtimesRepo = new RuntimesRepo(this.stmts, this.vault);
+    this.driveCredentialsRepo = new DriveCredentialsRepo(this.db, this.stmts, this.vault);
+    this.ledgerRepo = new LedgerRepo(this.stmts);
     this.migrate();
     this.seedDefaults();
   }
 
   close(): void {
+    this.stmts.clear();
     this.db.close();
   }
 
@@ -181,11 +148,17 @@ export class ColabDeckDb {
         updated_at TEXT NOT NULL,
         FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
       );
+
+      CREATE INDEX IF NOT EXISTS idx_usage_sessions_runtime_open
+        ON usage_sessions(runtime_id, ended_at);
+
+      CREATE INDEX IF NOT EXISTS idx_usage_sessions_started_at
+        ON usage_sessions(started_at DESC);
     `);
   }
 
   private seedDefaults(): void {
-    const existingSettings = this.db
+    const existingSettings = this.stmts
       .prepare('SELECT value_json FROM settings WHERE key = ?')
       .get('app_settings') as { value_json: string } | undefined;
 
@@ -202,7 +175,7 @@ export class ColabDeckDb {
         telemetryIntervalSec: 5,
         encryptedOAuthSecrets: this.vault.encryptJson(secrets),
       };
-      this.db
+      this.stmts
         .prepare('INSERT INTO settings (key, value_json) VALUES (?, ?)')
         .run('app_settings', JSON.stringify(payload));
     }
@@ -212,18 +185,18 @@ export class ColabDeckDb {
     } else {
       const current = this.getPersistedSettingsPayload();
       if (current.mockMode) {
-        this.db
+        this.stmts
           .prepare('INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)')
           .run('app_settings', JSON.stringify({ ...current, mockMode: false }));
       }
-      this.db.prepare("DELETE FROM accounts WHERE id LIKE 'acct-mock-%'").run();
-      this.db.prepare("DELETE FROM usage_sessions WHERE id LIKE 'sess-seed-%'").run();
+      this.stmts.prepare("DELETE FROM accounts WHERE id LIKE 'acct-mock-%'").run();
+      this.stmts.prepare("DELETE FROM usage_sessions WHERE id LIKE 'sess-seed-%'").run();
     }
   }
 
   seedMockDataIfEmpty(): void {
     const accountCount = (
-      this.db.prepare('SELECT COUNT(*) AS cnt FROM accounts').get() as { cnt: number }
+      this.stmts.prepare('SELECT COUNT(*) AS cnt FROM accounts').get() as { cnt: number }
     ).cnt;
 
     if (accountCount === 0) {
@@ -270,34 +243,25 @@ export class ColabDeckDb {
       ];
 
       for (const acct of mockAccounts) {
-        const encryptedTokens = this.vault.encryptJson({
-          accessToken: `mock-access-${acct.id}`,
-          refreshToken: `mock-refresh-${acct.id}`,
-          expiryDate: Date.now() + 3600_000,
-        } satisfies StoredOAuthTokens);
-        this.db
-          .prepare(
-            `INSERT INTO accounts (
-              id, email, name, avatar_url, scopes_json, encrypted_tokens,
-              status, status_message, is_active, last_ccu_json, updated_at
-            ) VALUES (?, ?, ?, NULL, ?, ?, 'active', NULL, ?, ?, ?)`,
-          )
-          .run(
-            acct.id,
-            acct.email,
-            acct.name,
-            JSON.stringify(['profile', 'email', 'https://www.googleapis.com/auth/colaboratory']),
-            encryptedTokens,
-            acct.isActive ? 1 : 0,
-            JSON.stringify(acct.ccu),
-            now,
-          );
+        this.accountsRepo.upsertAccount({
+          id: acct.id,
+          email: acct.email,
+          name: acct.name,
+          scopes: ['profile', 'email', 'https://www.googleapis.com/auth/colaboratory'],
+          tokens: {
+            accessToken: `mock-access-${acct.id}`,
+            refreshToken: `mock-refresh-${acct.id}`,
+            expiryDate: Date.now() + 3600_000,
+          },
+          isActive: acct.isActive,
+          ccu: acct.ccu,
+        });
       }
     }
   }
 
   private getPersistedSettingsPayload(): PersistedSettingsPayload {
-    const row = this.db
+    const row = this.stmts
       .prepare('SELECT value_json FROM settings WHERE key = ?')
       .get('app_settings') as { value_json: string };
     return JSON.parse(row.value_json) as PersistedSettingsPayload;
@@ -374,7 +338,7 @@ export class ColabDeckDb {
       encryptedOAuthSecrets: this.vault.encryptJson(secrets),
     };
 
-    this.db
+    this.stmts
       .prepare('INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)')
       .run('app_settings', JSON.stringify(next));
 
@@ -385,40 +349,21 @@ export class ColabDeckDb {
     return this.getSettings();
   }
 
+  // Accounts facade
   listAccountRows(): AccountRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM accounts ORDER BY is_active DESC, updated_at DESC')
-      .all() as unknown as AccountRow[];
-    return rows.map((row) => ({ ...row }));
+    return this.accountsRepo.listAccountRows();
   }
 
   getAccountRow(id: string): AccountRow | null {
-    const row = this.db
-      .prepare('SELECT * FROM accounts WHERE id = ?')
-      .get(id) as AccountRow | undefined;
-    return row ? { ...row } : null;
+    return this.accountsRepo.getAccountRow(id);
   }
 
   getAccountRowByEmail(email: string): AccountRow | null {
-    const row = this.db
-      .prepare('SELECT * FROM accounts WHERE email = ?')
-      .get(email) as AccountRow | undefined;
-    return row ? { ...row } : null;
+    return this.accountsRepo.getAccountRowByEmail(email);
   }
 
   rowToAccountSummary(row: AccountRow): AccountSummary {
-    return {
-      id: row.id,
-      email: row.email,
-      name: row.name,
-      avatarUrl: row.avatar_url,
-      scopes: JSON.parse(row.scopes_json) as string[],
-      status: row.status,
-      statusMessage: row.status_message,
-      isActive: row.is_active === 1,
-      ccu: row.last_ccu_json ? (JSON.parse(row.last_ccu_json) as CcuInfo) : null,
-      updatedAt: row.updated_at,
-    };
+    return this.accountsRepo.rowToAccountSummary(row);
   }
 
   upsertAccount(params: {
@@ -433,129 +378,34 @@ export class ColabDeckDb {
     isActive?: boolean;
     ccu?: CcuInfo | null;
   }): AccountSummary {
-    const now = new Date().toISOString();
-    const encryptedTokens = this.vault.encryptJson(params.tokens);
-
-    if (params.isActive) {
-      this.db.prepare('UPDATE accounts SET is_active = 0').run();
-    }
-
-    const existing = this.getAccountRow(params.id) || this.getAccountRowByEmail(params.email);
-    const id = existing ? existing.id : params.id;
-    const isActiveNum = params.isActive !== undefined ? (params.isActive ? 1 : 0) : existing ? existing.is_active : 0;
-
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE accounts SET
-            name = ?, avatar_url = ?, scopes_json = ?, encrypted_tokens = ?,
-            status = ?, status_message = ?, is_active = ?,
-            last_ccu_json = COALESCE(?, last_ccu_json), updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          params.name,
-          params.avatarUrl ?? existing.avatar_url,
-          JSON.stringify(params.scopes),
-          encryptedTokens,
-          params.status ?? 'active',
-          params.statusMessage ?? null,
-          isActiveNum,
-          params.ccu !== undefined ? (params.ccu ? JSON.stringify(params.ccu) : null) : null,
-          now,
-          id,
-        );
-    } else {
-      const hasAnyActive = (
-        this.db.prepare('SELECT COUNT(*) AS cnt FROM accounts WHERE is_active = 1').get() as { cnt: number }
-      ).cnt > 0;
-      const activeFlag = params.isActive !== undefined ? (params.isActive ? 1 : 0) : hasAnyActive ? 0 : 1;
-
-      this.db
-        .prepare(
-          `INSERT INTO accounts (
-            id, email, name, avatar_url, scopes_json, encrypted_tokens,
-            status, status_message, is_active, last_ccu_json, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          params.email,
-          params.name,
-          params.avatarUrl ?? null,
-          JSON.stringify(params.scopes),
-          encryptedTokens,
-          params.status ?? 'active',
-          params.statusMessage ?? null,
-          activeFlag,
-          params.ccu ? JSON.stringify(params.ccu) : null,
-          now,
-        );
-    }
-
-    const updated = this.getAccountRow(id)!;
-    return this.rowToAccountSummary(updated);
+    return this.accountsRepo.upsertAccount(params);
   }
 
   getAccountTokens(accountId: string): StoredOAuthTokens {
-    const row = this.getAccountRow(accountId);
-    if (!row) {
-      throw new Error(`Account not found: ${accountId}`);
-    }
-    return this.vault.decryptJson<StoredOAuthTokens>(row.encrypted_tokens);
+    return this.accountsRepo.getAccountTokens(accountId);
   }
 
   updateAccountTokens(accountId: string, tokens: StoredOAuthTokens): void {
-    const encrypted = this.vault.encryptJson(tokens);
-    this.db
-      .prepare('UPDATE accounts SET encrypted_tokens = ?, status = ?, status_message = NULL, updated_at = ? WHERE id = ?')
-      .run(encrypted, 'active', new Date().toISOString(), accountId);
+    this.accountsRepo.updateAccountTokens(accountId, tokens);
   }
 
   updateAccountStatus(accountId: string, status: AccountStatus, statusMessage: string | null): void {
-    this.db
-      .prepare('UPDATE accounts SET status = ?, status_message = ?, updated_at = ? WHERE id = ?')
-      .run(status, statusMessage, new Date().toISOString(), accountId);
+    this.accountsRepo.updateAccountStatus(accountId, status, statusMessage);
   }
 
   updateAccountCcu(accountId: string, ccu: CcuInfo): void {
-    this.db
-      .prepare(
-        `UPDATE accounts
-         SET last_ccu_json = ?,
-             status = CASE WHEN status = 'error' THEN 'active' ELSE status END,
-             status_message = CASE WHEN status = 'error' THEN NULL ELSE status_message END,
-             updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(JSON.stringify(ccu), new Date().toISOString(), accountId);
+    this.accountsRepo.updateAccountCcu(accountId, ccu);
   }
 
   setActiveAccount(accountId: string): void {
-    const target = this.getAccountRow(accountId);
-    if (!target) {
-      throw new Error(`Account not found: ${accountId}`);
-    }
-    this.db.prepare('UPDATE accounts SET is_active = 0').run();
-    this.db
-      .prepare('UPDATE accounts SET is_active = 1, updated_at = ? WHERE id = ?')
-      .run(new Date().toISOString(), accountId);
+    this.accountsRepo.setActiveAccount(accountId);
   }
 
   deleteAccount(accountId: string): void {
-    const target = this.getAccountRow(accountId);
-    if (!target) return;
-    this.db.prepare('DELETE FROM accounts WHERE id = ?').run(accountId);
-    if (target.is_active === 1) {
-      const next = this.db
-        .prepare('SELECT id FROM accounts ORDER BY updated_at DESC LIMIT 1')
-        .get() as { id: string } | undefined;
-      if (next) {
-        this.setActiveAccount(next.id);
-      }
-    }
+    this.accountsRepo.deleteAccount(accountId);
   }
 
+  // Managed runtimes facade
   saveManagedRuntime(params: {
     runtimeId: string;
     accountId: string;
@@ -570,145 +420,67 @@ export class ColabDeckDb {
     driveMounted: boolean;
     createdAt: string;
   }): void {
-    const encryptedToken = this.vault.encryptJson({ token: params.proxyToken });
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO managed_runtimes (
-          runtime_id, account_id, label, variant, accelerator, shape, endpoint,
-          base_url, encrypted_proxy_token, token_expiry, profile_id,
-          drive_mounted, guardrail_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, '{}', ?)`,
-      )
-      .run(
-        params.runtimeId,
-        params.accountId,
-        params.label,
-        params.variant,
-        params.accelerator,
-        params.shape,
-        params.endpoint,
-        params.baseUrl,
-        encryptedToken,
-        params.tokenExpiry,
-        params.driveMounted ? 1 : 0,
-        params.createdAt,
-      );
+    this.runtimesRepo.saveManagedRuntime(params);
   }
 
   listManagedRuntimeRows(): ManagedRuntimeRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM managed_runtimes ORDER BY created_at DESC')
-      .all() as unknown as ManagedRuntimeRow[];
-    return rows.map((r) => ({ ...r }));
+    return this.runtimesRepo.listManagedRuntimeRows();
   }
 
   getManagedRuntimeRow(runtimeId: string): ManagedRuntimeRow | null {
-    const row = this.db
-      .prepare('SELECT * FROM managed_runtimes WHERE runtime_id = ?')
-      .get(runtimeId) as ManagedRuntimeRow | undefined;
-    return row ? { ...row } : null;
+    return this.runtimesRepo.getManagedRuntimeRow(runtimeId);
   }
 
   getRuntimeProxyToken(runtimeId: string): string | null {
-    const row = this.getManagedRuntimeRow(runtimeId);
-    if (!row) return null;
-    const decrypted = this.vault.decryptJson<{ token: string }>(row.encrypted_proxy_token);
-    return decrypted.token;
+    return this.runtimesRepo.getRuntimeProxyToken(runtimeId);
   }
 
   updateRuntimeProxyToken(runtimeId: string, proxyToken: string, tokenExpiry: string): void {
-    const encryptedToken = this.vault.encryptJson({ token: proxyToken });
-    this.db
-      .prepare('UPDATE managed_runtimes SET encrypted_proxy_token = ?, token_expiry = ? WHERE runtime_id = ?')
-      .run(encryptedToken, tokenExpiry, runtimeId);
+    this.runtimesRepo.updateRuntimeProxyToken(runtimeId, proxyToken, tokenExpiry);
   }
 
   updateRuntimeDriveMounted(runtimeId: string, mounted: boolean): void {
-    this.db
-      .prepare('UPDATE managed_runtimes SET drive_mounted = ? WHERE runtime_id = ?')
-      .run(mounted ? 1 : 0, runtimeId);
+    this.runtimesRepo.updateRuntimeDriveMounted(runtimeId, mounted);
   }
 
   deleteManagedRuntime(runtimeId: string): void {
-    this.db.prepare('DELETE FROM managed_runtimes WHERE runtime_id = ?').run(runtimeId);
+    this.runtimesRepo.deleteManagedRuntime(runtimeId);
   }
 
+  // Drive credentials facade
   rowToDriveCredentialSummary(row: DriveCredentialRow): DriveCredentialSummary {
-    return {
-      id: row.id,
-      accountId: row.account_id,
-      source: row.source,
-      label: row.label,
-      driveEmail: row.drive_email,
-      remoteName: row.remote_name,
-      hasCustomClient: row.has_custom_client === 1,
-      isDefault: row.is_default === 1,
-      status: row.status,
-      statusMessage: row.status_message,
-      updatedAt: row.updated_at,
-    };
+    return this.driveCredentialsRepo.rowToDriveCredentialSummary(row);
   }
 
   listDriveCredentials(): DriveCredentialSummary[] {
-    const rows = this.db
-      .prepare('SELECT * FROM drive_credentials ORDER BY is_default DESC, updated_at DESC')
-      .all() as unknown as DriveCredentialRow[];
-    return rows.map((row) => this.rowToDriveCredentialSummary(row));
+    return this.driveCredentialsRepo.listDriveCredentials();
   }
 
   getDriveCredentialRow(id: string): DriveCredentialRow | null {
-    const row = this.db
-      .prepare('SELECT * FROM drive_credentials WHERE id = ?')
-      .get(id) as DriveCredentialRow | undefined;
-    return row ? { ...row } : null;
+    return this.driveCredentialsRepo.getDriveCredentialRow(id);
   }
 
   getDriveCredentialByAccountId(accountId: string): DriveCredentialRow | null {
-    const row = this.db
-      .prepare('SELECT * FROM drive_credentials WHERE account_id = ?')
-      .get(accountId) as DriveCredentialRow | undefined;
-    return row ? { ...row } : null;
+    return this.driveCredentialsRepo.getDriveCredentialByAccountId(accountId);
   }
 
   getUnscopedDriveCredentialRow(): DriveCredentialRow | null {
-    const row = this.db
-      .prepare('SELECT * FROM drive_credentials WHERE account_id IS NULL ORDER BY updated_at DESC LIMIT 1')
-      .get() as DriveCredentialRow | undefined;
-    return row ? { ...row } : null;
+    return this.driveCredentialsRepo.getUnscopedDriveCredentialRow();
   }
 
   getDriveCredentialSummary(id: string): DriveCredentialSummary | null {
-    const row = this.getDriveCredentialRow(id);
-    return row ? this.rowToDriveCredentialSummary(row) : null;
+    return this.driveCredentialsRepo.getDriveCredentialSummary(id);
   }
 
   getDriveCredentialPayload(id: string): StoredDriveCredentialPayload {
-    const row = this.getDriveCredentialRow(id);
-    if (!row) {
-      throw new Error(`Drive credential not found: ${id}`);
-    }
-    return this.vault.decryptJson<StoredDriveCredentialPayload>(row.encrypted_payload);
+    return this.driveCredentialsRepo.getDriveCredentialPayload(id);
   }
 
   resolveDriveCredentialForAccount(accountId: string): {
     summary: DriveCredentialSummary;
     payload: StoredDriveCredentialPayload;
   } | null {
-    const accountRow = this.db
-      .prepare('SELECT * FROM drive_credentials WHERE account_id = ? LIMIT 1')
-      .get(accountId) as DriveCredentialRow | undefined;
-    const targetRow =
-      accountRow ??
-      (this.db
-        .prepare('SELECT * FROM drive_credentials WHERE is_default = 1 ORDER BY updated_at DESC LIMIT 1')
-        .get() as DriveCredentialRow | undefined);
-    if (!targetRow) {
-      return null;
-    }
-    return {
-      summary: this.rowToDriveCredentialSummary(targetRow),
-      payload: this.vault.decryptJson<StoredDriveCredentialPayload>(targetRow.encrypted_payload),
-    };
+    return this.driveCredentialsRepo.resolveDriveCredentialForAccount(accountId);
   }
 
   upsertDriveCredential(params: {
@@ -724,207 +496,43 @@ export class ColabDeckDb {
     statusMessage?: string | null;
     payload: StoredDriveCredentialPayload;
   }): DriveCredentialSummary {
-    const now = new Date().toISOString();
-    const encrypted = this.vault.encryptJson(params.payload);
-
-    const existing = params.accountId
-      ? this.getDriveCredentialByAccountId(params.accountId)
-      : this.getUnscopedDriveCredentialRow();
-    const id = existing?.id ?? params.id ?? `drv-${crypto.randomUUID().slice(0, 12)}`;
-
-    const hasAnyDefault =
-      (
-        this.db.prepare('SELECT COUNT(*) AS cnt FROM drive_credentials WHERE is_default = 1').get() as {
-          cnt: number;
-        }
-      ).cnt > 0;
-    const isDefault =
-      params.isDefault !== undefined ? params.isDefault : existing ? existing.is_default === 1 : !hasAnyDefault;
-
-    if (isDefault) {
-      this.db.prepare('UPDATE drive_credentials SET is_default = 0').run();
-    }
-
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE drive_credentials SET
-            account_id = ?, source = ?, label = ?, drive_email = ?, remote_name = ?,
-            has_custom_client = ?, is_default = ?, status = ?, status_message = ?,
-            encrypted_payload = ?, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          params.accountId,
-          params.source,
-          params.label,
-          params.driveEmail ?? null,
-          params.remoteName,
-          params.hasCustomClient ? 1 : 0,
-          isDefault ? 1 : 0,
-          params.status ?? 'active',
-          params.statusMessage ?? null,
-          encrypted,
-          now,
-          id,
-        );
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO drive_credentials (
-            id, account_id, source, label, drive_email, remote_name,
-            has_custom_client, is_default, status, status_message,
-            encrypted_payload, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          params.accountId,
-          params.source,
-          params.label,
-          params.driveEmail ?? null,
-          params.remoteName,
-          params.hasCustomClient ? 1 : 0,
-          isDefault ? 1 : 0,
-          params.status ?? 'active',
-          params.statusMessage ?? null,
-          encrypted,
-          now,
-        );
-    }
-
-    return this.getDriveCredentialSummary(id)!;
+    return this.driveCredentialsRepo.upsertDriveCredential(params);
   }
 
   updateDriveCredentialMeta(
     id: string,
     patch: { label?: string; isDefault?: boolean; accountId?: string | null },
   ): DriveCredentialSummary | null {
-    const existing = this.getDriveCredentialRow(id);
-    if (!existing) return null;
-
-    if (patch.accountId !== undefined && patch.accountId !== null) {
-      const owner = this.getDriveCredentialByAccountId(patch.accountId);
-      if (owner && owner.id !== id) {
-        throw new Error(`Account ${patch.accountId} already has a dedicated Drive credential`);
-      }
-    }
-
-    if (patch.isDefault === true) {
-      this.db.prepare('UPDATE drive_credentials SET is_default = 0').run();
-    }
-
-    const nextLabel = patch.label !== undefined ? patch.label : existing.label;
-    const nextIsDefault = patch.isDefault !== undefined ? (patch.isDefault ? 1 : 0) : existing.is_default;
-    const nextAccountId = patch.accountId !== undefined ? patch.accountId : existing.account_id;
-    const now = new Date().toISOString();
-
-    this.db
-      .prepare(
-        `UPDATE drive_credentials
-         SET label = ?, is_default = ?, account_id = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(nextLabel, nextIsDefault, nextAccountId, now, id);
-
-    return this.getDriveCredentialSummary(id);
+    return this.driveCredentialsRepo.updateDriveCredentialMeta(id, patch);
   }
 
-  updateDriveCredentialStatus(id: string, status: 'active' | 'error', statusMessage: string | null): void {
-    this.db
-      .prepare('UPDATE drive_credentials SET status = ?, status_message = ?, updated_at = ? WHERE id = ?')
-      .run(status, statusMessage, new Date().toISOString(), id);
+  updateDriveCredentialStatus(
+    id: string,
+    status: 'active' | 'error',
+    statusMessage: string | null,
+  ): void {
+    this.driveCredentialsRepo.updateDriveCredentialStatus(id, status, statusMessage);
   }
 
   updateDriveCredentialPayload(id: string, payload: StoredDriveCredentialPayload): void {
-    const encrypted = this.vault.encryptJson(payload);
-    this.db
-      .prepare(
-        `UPDATE drive_credentials
-         SET encrypted_payload = ?, has_custom_client = ?, status = 'active', status_message = NULL, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(encrypted, payload.clientId && payload.clientSecret ? 1 : 0, new Date().toISOString(), id);
+    this.driveCredentialsRepo.updateDriveCredentialPayload(id, payload);
   }
 
   deleteDriveCredential(id: string): boolean {
-    const existing = this.getDriveCredentialRow(id);
-    if (!existing) return false;
-    this.db.prepare('DELETE FROM drive_credentials WHERE id = ?').run(id);
-    if (existing.is_default === 1) {
-      const next = this.db
-        .prepare('SELECT id FROM drive_credentials ORDER BY updated_at DESC LIMIT 1')
-        .get() as { id: string } | undefined;
-      if (next) {
-        this.db.prepare('UPDATE drive_credentials SET is_default = 1 WHERE id = ?').run(next.id);
-      }
-    }
-    return true;
+    return this.driveCredentialsRepo.deleteDriveCredential(id);
   }
 
+  // Ledger facade
   insertUsageSession(session: UsageSession): void {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO usage_sessions (
-          id, account_id, account_email, runtime_id, accelerator, shape,
-          profile_name, started_at, ended_at, start_ccu, end_ccu, consumed_ccu, stop_reason
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        session.id,
-        session.accountId,
-        session.accountEmail,
-        session.runtimeId,
-        session.accelerator,
-        session.shape,
-        session.startedAt,
-        session.endedAt,
-        session.startCcu,
-        session.endCcu,
-        session.consumedCcu,
-        session.stopReason,
-      );
+    this.ledgerRepo.insertUsageSession(session);
   }
 
   listUsageSessions(limit = 200): UsageSession[] {
-    const rows = this.db
-      .prepare('SELECT * FROM usage_sessions ORDER BY started_at DESC LIMIT ?')
-      .all(limit) as unknown as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      accountId: String(r.account_id),
-      accountEmail: String(r.account_email),
-      runtimeId: String(r.runtime_id),
-      accelerator: r.accelerator as UsageSession['accelerator'],
-      shape: r.shape as UsageSession['shape'],
-      startedAt: String(r.started_at),
-      endedAt: r.ended_at ? String(r.ended_at) : null,
-      startCcu: Number(r.start_ccu),
-      endCcu: r.end_ccu !== null && r.end_ccu !== undefined ? Number(r.end_ccu) : null,
-      consumedCcu: Number(r.consumed_ccu),
-      stopReason: r.stop_reason ? String(r.stop_reason) : null,
-    }));
+    return this.ledgerRepo.listUsageSessions(limit);
   }
 
   getActiveSessionForRuntime(runtimeId: string): UsageSession | null {
-    const row = this.db
-      .prepare('SELECT * FROM usage_sessions WHERE runtime_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1')
-      .get(runtimeId) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      id: String(row.id),
-      accountId: String(row.account_id),
-      accountEmail: String(row.account_email),
-      runtimeId: String(row.runtime_id),
-      accelerator: row.accelerator as UsageSession['accelerator'],
-      shape: row.shape as UsageSession['shape'],
-      startedAt: String(row.started_at),
-      endedAt: null,
-      startCcu: Number(row.start_ccu),
-      endCcu: null,
-      consumedCcu: Number(row.consumed_ccu),
-      stopReason: null,
-    };
+    return this.ledgerRepo.getActiveSessionForRuntime(runtimeId);
   }
 
   closeUsageSession(params: {
@@ -934,12 +542,14 @@ export class ColabDeckDb {
     consumedCcu: number;
     stopReason: string;
   }): void {
-    this.db
-      .prepare(
-        `UPDATE usage_sessions
-         SET ended_at = ?, end_ccu = ?, consumed_ccu = ?, stop_reason = ?
-         WHERE runtime_id = ? AND ended_at IS NULL`,
-      )
-      .run(params.endedAt, params.endCcu, params.consumedCcu, params.stopReason, params.runtimeId);
+    this.ledgerRepo.closeUsageSession(params);
+  }
+
+  getLatestEndedSessionForRuntime(runtimeId: string): UsageSession | null {
+    return this.ledgerRepo.getLatestEndedSessionForRuntime(runtimeId);
+  }
+
+  updateEndedSessionCcu(params: { id: string; endCcu: number; consumedCcu: number }): void {
+    this.ledgerRepo.updateEndedSessionCcu(params);
   }
 }

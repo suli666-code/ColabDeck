@@ -6,6 +6,7 @@ import type { MockColabAdapter } from './colab/mock-adapter.js';
 import type { TerminalBridge } from './colab/terminal-bridge.js';
 import type { ServerConfig } from './config.js';
 import type { ColabDeckDb } from './db/sqlite.js';
+import type { CapyIntegrationService } from './services/capy-integration.js';
 import type { CcuPollerService } from './services/ccu-poller.js';
 import type { CodexIntegrationService } from './services/codex-integration.js';
 import type { DriveSyncService } from './services/drive-sync.js';
@@ -17,8 +18,10 @@ import type { TelemetryService } from './services/telemetry.js';
 import type { TrainingMonitorService } from './services/training-monitor.js';
 
 export interface DesktopHooks {
+  isFramelessWindow?: boolean;
   onOpenExternal?: (url: string) => void;
   onFocusWindow?: () => void;
+  onThemeChanged?: (theme: 'dark' | 'light') => void;
 }
 
 export interface AppContext {
@@ -40,5 +43,6 @@ export interface AppContext {
   trainingMonitor: TrainingMonitorService;
   localFileSync: LocalFileSyncService;
   codexIntegration: CodexIntegrationService;
+  capyIntegration: CapyIntegrationService;
   desktopHooks?: DesktopHooks;
 }

@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import { cleanTerminalOutput } from '../utils/terminal-cleaner.js';
 import { getProxyAgentForUrl } from '../utils/network-proxy.js';
+import { TerminalRingBuffer } from './terminal-ring-buffer.js';
 import { safeCloseWebSocket } from './ws-utils.js';
 
 export const DEFAULT_TERMINAL_SESSION_ID = 'main';
@@ -129,14 +130,14 @@ interface RuntimeTerminalSession {
   reconnecting: boolean;
   reconnectTimer: NodeJS.Timeout | null;
   ephemeralCleanupTimer: NodeJS.Timeout | null;
-  chunks: TerminalOutputChunk[];
-  totalBufferedBytes: number;
+  chunks: TerminalRingBuffer;
   nextSeq: number;
   listeners: Set<(chunk: { seq: number; data: string }) => void>;
 }
 
 const RECONNECT_DELAYS_MS = [600, 1500, 3000, 5000, 8000];
 const MAX_BUFFER_BYTES = 256 * 1024;
+const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
 const EPHEMERAL_IDLE_GRACE_MS = 1500;
 
 function normalizeSessionId(sessionId?: string): string {
@@ -217,8 +218,7 @@ export class TerminalBridge {
       reconnecting: false,
       reconnectTimer: null,
       ephemeralCleanupTimer: null,
-      chunks: [],
-      totalBufferedBytes: 0,
+      chunks: new TerminalRingBuffer(MAX_BUFFER_BYTES),
       nextSeq: 1,
       listeners: new Set(),
     };
@@ -227,9 +227,11 @@ export class TerminalBridge {
   }
 
   private sendToSocket(ws: WebSocket, data: string, replay = false): void {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(replay ? { data, replay: true } : { data }));
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (!replay && ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+      return;
     }
+    ws.send(JSON.stringify(replay ? { data, replay: true } : { data }));
   }
 
   private broadcastOutput(session: RuntimeTerminalSession, data: string): void {
@@ -246,13 +248,6 @@ export class TerminalBridge {
     };
 
     session.chunks.push(chunk);
-    session.totalBufferedBytes += bytes;
-    while (session.totalBufferedBytes > MAX_BUFFER_BYTES && session.chunks.length > 1) {
-      const removed = session.chunks.shift();
-      if (removed) {
-        session.totalBufferedBytes -= removed.bytes;
-      }
-    }
 
     for (const ws of session.clients) {
       this.sendToSocket(ws, sanitized);
@@ -439,7 +434,7 @@ export class TerminalBridge {
     // Replay existing buffered scrollback to late-joining UI windows (with DSR/CPR queries stripped)
     if (session.chunks.length > 0) {
       const replay = stripTerminalQuerySequences(
-        session.chunks.map((c) => c.data).join(''),
+        session.chunks.toArray().map((c) => c.data).join(''),
         { includeCursorQueries: true },
       );
       if (replay) {
@@ -570,7 +565,7 @@ export class TerminalBridge {
 
     const sinceSeq = opts.sinceSeq ?? 0;
     const raw = session.chunks
-      .filter((c) => c.seq >= sinceSeq)
+      .readSince(sinceSeq - 1)
       .map((c) => c.data)
       .join('');
 
@@ -670,8 +665,7 @@ export class TerminalBridge {
     }
     session.clients.clear();
     session.listeners.clear();
-    session.chunks = [];
-    session.totalBufferedBytes = 0;
+    session.chunks.clear();
     this.sessions.delete(key);
   }
 

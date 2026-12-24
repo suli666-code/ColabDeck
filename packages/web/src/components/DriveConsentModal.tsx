@@ -1,19 +1,34 @@
-import { AlertTriangle, CheckCircle2, ExternalLink, HardDrive, Settings2, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  HardDrive,
+  Settings2,
+  XCircle,
+} from 'lucide-react';
 import React, { useState } from 'react';
 import { api } from '../api/client';
-import { useColabDeck } from '../api/ColabDeckContext';
+import {
+  pushToast,
+  setPendingDriveAuth,
+  usePendingDriveAuth,
+  useRuntimes,
+} from '../store/workbenchStore';
+import { GlassModal } from '../ui/GlassModal';
 
 export const DriveConsentModal: React.FC<{
   onOpenDriveSetup?: (accountId?: string | null) => void;
 }> = ({ onOpenDriveSetup }) => {
-  const { pendingDriveAuth, setPendingDriveAuth, runtimes, pushToast } = useColabDeck();
+  const pendingDriveAuth = usePendingDriveAuth();
+  const runtimes = useRuntimes();
   const [busy, setBusy] = useState(false);
 
-  if (!pendingDriveAuth) return null;
-
-  const targetRuntime = runtimes.find((r) => r.id === pendingDriveAuth.runtimeId) ?? null;
+  const targetRuntime = pendingDriveAuth
+    ? (runtimes.find((r) => r.id === pendingDriveAuth.runtimeId) ?? null)
+    : null;
 
   const handleContinue = async () => {
+    if (!pendingDriveAuth) return;
     setBusy(true);
     try {
       await api.continueDriveAuth(pendingDriveAuth.runtimeId);
@@ -27,6 +42,7 @@ export const DriveConsentModal: React.FC<{
   };
 
   const handleCancel = async () => {
+    if (!pendingDriveAuth) return;
     setBusy(true);
     try {
       await api.cancelDriveAuth(pendingDriveAuth.runtimeId);
@@ -45,83 +61,93 @@ export const DriveConsentModal: React.FC<{
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-5 shadow-2xl">
-        <div className="flex items-center gap-2.5 border-b border-slate-200 pb-3">
-          <HardDrive className="h-5 w-5 text-emerald-600" />
-          <div>
-            <h3 className="text-base font-semibold text-slate-900">Google Drive 临时挂载授权 (dfs_ephemeral)</h3>
-            <p className="text-[13px] text-slate-600">
-              官方 Colab 运行时要求完成一次 Drive 访问同意后方可挂载 /content/drive
-            </p>
-          </div>
-        </div>
-
-        {pendingDriveAuth.fallbackFromRclone && (
-          <div className="mt-3 flex items-start gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+    <GlassModal
+      open={Boolean(pendingDriveAuth)}
+      onClose={() => void handleCancel()}
+      maxWidthClass="max-w-xl"
+    >
+      {pendingDriveAuth && (
+        <div className="p-6">
+          <div className="glass-header flex items-center gap-3 pb-4">
+            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]">
+              <HardDrive className="h-5 w-5" />
+            </div>
             <div>
-              <div className="font-semibold">Drive 自动挂载失败，已切换为官方授权</div>
-              {pendingDriveAuth.fallbackReason && (
-                <div className="mt-0.5 text-amber-800">{pendingDriveAuth.fallbackReason}</div>
-              )}
+              <h3 className="text-[18px] font-bold text-[var(--text-primary)]">
+                Google Drive 临时挂载授权
+              </h3>
+              <p className="text-[13px] text-[var(--text-muted)]">
+                官方运行时要求完成一次访问同意 (dfs_ephemeral)
+              </p>
             </div>
           </div>
-        )}
 
-        <div className="mt-4 space-y-3 text-sm text-slate-800">
-          <p>1. 点击下方链接在新标签页中授权 Google Drive 访问权限（已尝试自动拉起浏览器）：</p>
-          <a
-            href={pendingDriveAuth.consentUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="flex items-center justify-between rounded border border-blue-300 bg-blue-50 px-3 py-2.5 font-mono text-[13px] text-blue-700 hover:bg-blue-100"
-          >
-            <span className="truncate">{pendingDriveAuth.consentUrl}</span>
-            <ExternalLink className="ml-2 h-4 w-4 shrink-0" />
-          </a>
-          <p className="text-slate-700">
-            2. 在弹出的 Google 授权页点击“允许”完成同意后，后台会自动检测完成挂载；也可点击下方“我已完成授权”立即确认。
-          </p>
-        </div>
-
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
-          {onOpenDriveSetup ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleGoConfigureAutoMount()}
-              className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2.5 py-2 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-              配置一次授权永久自动挂载
-            </button>
-          ) : (
-            <span />
+          {pendingDriveAuth.fallbackFromRclone && (
+            <div className="mt-4 flex items-start gap-2.5 rounded-2xl border border-[var(--accent-amber)]/35 bg-[var(--accent-amber-soft)] px-4 py-3 text-[13px] text-[var(--accent-amber)]">
+              <AlertTriangle className="mt-0.5 h-[18px] w-[18px] shrink-0" />
+              <div>
+                <div className="font-semibold">自动挂载失败，已切换为官方授权</div>
+                {pendingDriveAuth.fallbackReason && (
+                  <div className="mt-0.5 opacity-90">{pendingDriveAuth.fallbackReason}</div>
+                )}
+              </div>
+            </div>
           )}
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleCancel()}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-700 hover:bg-slate-100"
+          <div className="mt-4 space-y-3 text-[14px] text-[var(--text-secondary)]">
+            <p>1. 点击下方链接在新标签页中允许 Google Drive 访问权限：</p>
+            <a
+              href={pendingDriveAuth.consentUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center justify-between rounded-2xl border border-[var(--accent-primary)]/35 bg-[var(--accent-primary-soft)] px-4 py-3 font-mono text-[13px] text-[var(--accent-primary)] transition hover:brightness-110"
             >
-              <XCircle className="h-4 w-4" />
-              取消挂载
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleContinue()}
-              className="inline-flex items-center gap-1.5 rounded bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
-            >
-              <CheckCircle2 className="h-4 w-4" />
-              {busy ? '正在完成挂载...' : '我已完成授权'}
-            </button>
+              <span className="truncate">{pendingDriveAuth.consentUrl}</span>
+              <ExternalLink className="ml-2.5 h-[18px] w-[18px] shrink-0" />
+            </a>
+            <p className="text-[13.5px] text-[var(--text-muted)]">
+              2. 完成授权后后台会自动检测挂载；也可点击下方「我已完成授权」立即确认。
+            </p>
+          </div>
+
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2.5">
+            {onOpenDriveSetup ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleGoConfigureAutoMount()}
+                className="glass-btn inline-flex h-[40px] items-center gap-1.5 rounded-full px-4 text-[13px] font-medium text-[var(--accent-emerald)]"
+              >
+                <Settings2 className="h-4 w-4" />
+                配置自动挂载
+              </button>
+            ) : (
+              <span />
+            )}
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleCancel()}
+                className="glass-btn inline-flex h-[40px] items-center gap-1.5 rounded-full px-4 text-[13.5px] font-medium"
+              >
+                <XCircle className="h-4 w-4" />
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleContinue()}
+                className="glass-btn-emerald inline-flex h-[40px] items-center gap-1.5 rounded-full px-5 text-[13.5px] font-semibold disabled:opacity-60"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                {busy ? '正在挂载...' : '我已完成授权'}
+              </button>
+            </div>
           </div>
         </div>
-      </div>
-    </div>
+      )}
+    </GlassModal>
   );
 };

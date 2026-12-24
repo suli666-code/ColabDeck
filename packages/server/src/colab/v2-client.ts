@@ -307,17 +307,21 @@ export class ColabV2Client {
       try {
         const sessRes = await fetch(`${proxyContext.baseUrl}/api/sessions`, {
           headers: { 'X-Colab-Runtime-Proxy-Token': proxyContext.proxyToken },
+          signal: AbortSignal.timeout(1500),
         });
         if (sessRes.ok) {
           const sessions = (await sessRes.json()) as Array<{ id?: string }>;
-          for (const s of sessions) {
-            if (s.id) {
-              await fetch(`${proxyContext.baseUrl}/api/sessions/${encodeURIComponent(s.id)}`, {
-                method: 'DELETE',
-                headers: { 'X-Colab-Runtime-Proxy-Token': proxyContext.proxyToken },
-              }).catch(() => undefined);
-            }
-          }
+          await Promise.allSettled(
+            sessions
+              .filter((s): s is { id: string } => Boolean(s.id))
+              .map((s) =>
+                fetch(`${proxyContext.baseUrl}/api/sessions/${encodeURIComponent(s.id)}`, {
+                  method: 'DELETE',
+                  headers: { 'X-Colab-Runtime-Proxy-Token': proxyContext.proxyToken },
+                  signal: AbortSignal.timeout(1500),
+                }).catch(() => undefined),
+              ),
+          );
         }
       } catch {
         // Best-effort Jupyter session cleanup
@@ -330,6 +334,7 @@ export class ColabV2Client {
       {
         method: 'DELETE',
         headers: this.headers(accessToken),
+        signal: AbortSignal.timeout(15_000),
       },
     );
     if (!res.ok) {

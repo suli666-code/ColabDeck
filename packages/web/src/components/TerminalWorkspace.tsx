@@ -6,10 +6,20 @@ import type {
 } from '@colab-deck/shared';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { Terminal } from '@xterm/xterm';
+import { Terminal, type ITheme } from '@xterm/xterm';
 import { Loader2, Plus, RotateCcw, Terminal as TerminalIcon, X } from 'lucide-react';
+import { motion } from 'motion/react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useColabDeck } from '../api/ColabDeckContext';
+import {
+  relaunchPreemptedRuntime,
+  useAccounts,
+  usePreemptedNotice,
+  useRelaunchingPreempted,
+  useRuntimes,
+  useSelectedRuntime,
+  useTheme,
+  type ThemeMode,
+} from '../store/workbenchStore';
 
 interface TermTab {
   id: string;
@@ -51,45 +61,78 @@ function stripTerminalAutoResponses(
   return out;
 }
 
-const FINALSHELL_TERMINAL_THEME = {
-  background: '#0f192a',
-  foreground: '#e8eef5',
-  cursor: '#38bdf8',
-  cursorAccent: '#0f192a',
-  selectionBackground: 'rgba(56, 189, 248, 0.30)',
+const DARK_GLASS_TERMINAL_THEME: ITheme = {
+  background: '#070c17',
+  foreground: '#e8f0fc',
+  cursor: '#5cc8ff',
+  cursorAccent: '#070c17',
+  selectionBackground: 'rgba(92, 200, 255, 0.28)',
   black: '#1e293b',
-  red: '#f87171',
-  green: '#4ade80',
-  yellow: '#facc15',
+  red: '#fb7185',
+  green: '#3ee3a8',
+  yellow: '#fbbf24',
   blue: '#60a5fa',
-  magenta: '#e879f9',
+  magenta: '#c084fc',
   cyan: '#22d3ee',
   white: '#e2e8f0',
-  brightBlack: '#64748b',
-  brightRed: '#fca5a5',
-  brightGreen: '#86efac',
-  brightYellow: '#fde047',
+  brightBlack: '#6e809e',
+  brightRed: '#fda4af',
+  brightGreen: '#6ee7b7',
+  brightYellow: '#fde68a',
   brightBlue: '#93c5fd',
-  brightMagenta: '#f0abfc',
+  brightMagenta: '#d8b4fe',
   brightCyan: '#67e8f9',
   brightWhite: '#ffffff',
 };
 
+const LIGHT_CRYSTAL_TERMINAL_THEME: ITheme = {
+  background: '#e3ebf6',
+  foreground: '#0d1526',
+  cursor: '#0284c7',
+  cursorAccent: '#e3ebf6',
+  selectionBackground: 'rgba(2, 132, 199, 0.24)',
+  black: '#0f172a',
+  red: '#be123c',
+  green: '#047857',
+  yellow: '#b45309',
+  blue: '#1d4ed8',
+  magenta: '#7e22ce',
+  cyan: '#0e7490',
+  white: '#334155',
+  brightBlack: '#475569',
+  brightRed: '#e11d48',
+  brightGreen: '#059669',
+  brightYellow: '#d97706',
+  brightBlue: '#2563eb',
+  brightMagenta: '#9333ea',
+  brightCyan: '#0891b2',
+  brightWhite: '#1e293b',
+};
+
+function getTerminalTheme(theme: ThemeMode): ITheme {
+  return theme === 'light' ? LIGHT_CRYSTAL_TERMINAL_THEME : DARK_GLASS_TERMINAL_THEME;
+}
+
+const RESIZE_DEBOUNCE_MS = 80;
+
 const TerminalPane: React.FC<{
   tab: TermTab;
   active: boolean;
+  theme: ThemeMode;
   runtimeLive: boolean;
-  quickCommandSignal: { tabId: string; cmd: string; seq: number } | null;
   closingTabIdsRef: React.MutableRefObject<Set<string>>;
-}> = ({ tab, active, runtimeLive, quickCommandSignal, closingTabIdsRef }) => {
+}> = ({ tab, active, theme, runtimeLive, closingTabIdsRef }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const replayPendingRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const runtimeLiveRef = useRef(runtimeLive);
+  const themeRef = useRef(theme);
   runtimeLiveRef.current = runtimeLive;
+  themeRef.current = theme;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -98,10 +141,10 @@ const TerminalPane: React.FC<{
     const term = new Terminal({
       cursorBlink: true,
       scrollback: 10000,
-      fontSize: 15,
-      lineHeight: 1.3,
-      fontFamily: '"JetBrains Mono", "Cascadia Code", Consolas, monospace',
-      theme: FINALSHELL_TERMINAL_THEME,
+      fontSize: 15.5,
+      lineHeight: 1.38,
+      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Consolas, monospace',
+      theme: getTerminalTheme(themeRef.current),
     });
     const fitAddon = new FitAddon();
     const linksAddon = new WebLinksAddon();
@@ -116,7 +159,7 @@ const TerminalPane: React.FC<{
     replayPendingRef.current = 0;
 
     let disposed = false;
-    let reconnectTimer: number | null = null;
+    let resizeTimer: number | null = null;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = tab.isPrimary ? '' : `?sessionId=${encodeURIComponent(tab.sessionId)}`;
     const wsUrl = `${proto}//${window.location.host}/ws/terminal/${encodeURIComponent(tab.runtimeId)}${qs}`;
@@ -132,6 +175,21 @@ const TerminalPane: React.FC<{
         lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
         ws.send(JSON.stringify({ cols: term.cols, rows: term.rows }));
       }
+    };
+
+    const scheduleResize = () => {
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+      }
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        try {
+          if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
+          sendResizeIfChanged(wsRef.current);
+        } catch {
+          // Ignore when hidden
+        }
+      }, RESIZE_DEBOUNCE_MS);
     };
 
     const connectSocket = (attempt = 0) => {
@@ -169,7 +227,8 @@ const TerminalPane: React.FC<{
           wsRef.current = null;
         }
         if (!disposed && runtimeLiveRef.current && attempt < 6) {
-          reconnectTimer = window.setTimeout(() => {
+          reconnectTimerRef.current = window.setTimeout(() => {
+            reconnectTimerRef.current = null;
             connectSocket(attempt + 1);
           }, 1200);
         }
@@ -188,20 +247,17 @@ const TerminalPane: React.FC<{
     });
 
     const resizeObserver = new ResizeObserver(() => {
-      try {
-        if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
-        sendResizeIfChanged(wsRef.current);
-      } catch {
-        // Ignore when hidden
-      }
+      scheduleResize();
     });
     resizeObserver.observe(el);
 
     return () => {
       disposed = true;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
       }
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       dataDisp.dispose();
       const ws = wsRef.current;
@@ -226,8 +282,21 @@ const TerminalPane: React.FC<{
   }, [tab.runtimeId, tab.sessionId]);
 
   useEffect(() => {
+    if (!runtimeLive && reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, [runtimeLive]);
+
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = getTerminalTheme(theme);
+    }
+  }, [theme]);
+
+  useEffect(() => {
     if (active) {
-      setTimeout(() => {
+      const timer = window.setTimeout(() => {
         const el = containerRef.current;
         if (el && el.clientWidth > 0 && el.clientHeight > 0) {
           fitRef.current?.fit();
@@ -247,23 +316,16 @@ const TerminalPane: React.FC<{
           }
         }
         termRef.current?.focus();
-      }, 20);
+      }, 60);
+      return () => window.clearTimeout(timer);
     }
   }, [active]);
 
-  useEffect(() => {
-    if (
-      quickCommandSignal &&
-      quickCommandSignal.tabId === tab.id &&
-      wsRef.current?.readyState === WebSocket.OPEN
-    ) {
-      wsRef.current.send(JSON.stringify({ data: `${quickCommandSignal.cmd}\r` }));
-    }
-  }, [quickCommandSignal, tab.id]);
-
   return (
     <div
-      className={`h-full w-full bg-[#0f192a] px-2.5 py-1.5 ${active ? 'block' : 'hidden'}`}
+      className={`h-full w-full bg-[var(--terminal-bg)] px-3.5 py-2.5 transition-colors duration-200 ${
+        active ? 'block' : 'hidden'
+      }`}
     >
       <div ref={containerRef} className="h-full w-full overflow-hidden" />
     </div>
@@ -271,28 +333,23 @@ const TerminalPane: React.FC<{
 };
 
 export const TerminalWorkspace: React.FC = () => {
-  const {
-    selectedRuntime,
-    runtimes,
-    accounts,
-    preemptedNotice,
-    relaunchingPreempted,
-    relaunchPreemptedRuntime,
-  } = useColabDeck();
+  const selectedRuntime = useSelectedRuntime();
+  const runtimes = useRuntimes();
+  const accounts = useAccounts();
+  const preemptedNotice = usePreemptedNotice();
+  const relaunchingPreempted = useRelaunchingPreempted();
+  const theme = useTheme();
 
   const [tabs, setTabs] = useState<TermTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [quickSignal, setQuickSignal] = useState<{
-    tabId: string;
-    cmd: string;
-    seq: number;
-  } | null>(null);
   const nextTabNumByRuntimeRef = useRef<Record<string, number>>({});
   const closingTabIdsRef = useRef<Set<string>>(new Set());
 
-  const liveIds = useMemo(() => new Set(runtimes.map((r) => r.id)), [runtimes]);
+  const liveIds = useMemo(
+    () => new Set(runtimes.filter((r) => r.status === 'connected').map((r) => r.id)),
+    [runtimes],
+  );
 
-  // Auto-open primary terminal tab when selecting a runtime without an existing tab (preserving historical disconnected tabs)
   useEffect(() => {
     if (!selectedRuntime) return;
     setTabs((prev) => {
@@ -396,11 +453,6 @@ export const TerminalWorkspace: React.FC = () => {
     });
   };
 
-  const sendQuickCommand = (cmd: string) => {
-    if (!activeTabId) return;
-    setQuickSignal((prev) => ({ tabId: activeTabId, cmd, seq: (prev?.seq ?? 0) + 1 }));
-  };
-
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const activeTabIsLive = Boolean(activeTab && liveIds.has(activeTab.runtimeId));
 
@@ -423,39 +475,49 @@ export const TerminalWorkspace: React.FC = () => {
   };
 
   return (
-    <section className="fs-panel flex h-full w-full flex-col overflow-hidden">
-      {/* Terminal Tab Strip */}
-      <div className="fs-header flex h-10 shrink-0 items-center justify-between gap-2 px-2.5">
+    <section className="glass-island flex h-full w-full flex-col overflow-hidden rounded-[24px]">
+      {/* Minimal Terminal Tab Strip (example quick commands removed) */}
+      <div className="glass-header flex h-[46px] shrink-0 items-center justify-between gap-2 px-3.5">
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
-          <TerminalIcon className="mx-1 h-4 w-4 shrink-0 text-blue-600" />
+          <TerminalIcon className="mr-1 h-[18px] w-[18px] shrink-0 text-[var(--accent-primary)]" />
           {tabs.map((tab) => {
             const isLive = liveIds.has(tab.runtimeId);
+            const active = activeTabId === tab.id;
             return (
               <div
                 key={tab.id}
                 onClick={() => setActiveTabId(tab.id)}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-[13px] ${
-                  activeTabId === tab.id
-                    ? 'border border-slate-300 border-t-2 border-t-blue-600 bg-white font-semibold text-slate-900 shadow-2xs'
-                    : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                className={`relative flex shrink-0 cursor-pointer items-center gap-2 rounded-full px-3.5 py-1 text-[13.5px] transition-colors ${
+                  active
+                    ? 'font-semibold text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--row-hover)] hover:text-[var(--text-secondary)]'
                 }`}
               >
-                <span>{tab.title}</span>
-                {!isLive && (
-                  <span className="rounded bg-amber-100 px-1.5 py-0.2 text-[11px] font-medium text-amber-800">
-                    已断开
-                  </span>
+                {active && (
+                  <motion.span
+                    layoutId="active-term-tab"
+                    transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                    className="pointer-events-none absolute inset-0 rounded-full border border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] shadow-[var(--glass-highlight-sm)]"
+                  />
                 )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleCloseTab(tab.id);
-                  }}
-                  className="text-slate-400 hover:text-slate-800"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                <span className="relative z-10 flex items-center gap-2">
+                  <span>{tab.title}</span>
+                  {!isLive && (
+                    <span className="rounded-full bg-[var(--accent-amber-soft)] px-2 py-0.2 text-[11.5px] font-semibold text-[var(--accent-amber)]">
+                      离线
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCloseTab(tab.id);
+                    }}
+                    className="rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </span>
               </div>
             );
           })}
@@ -464,71 +526,58 @@ export const TerminalWorkspace: React.FC = () => {
             disabled={!selectedRuntime}
             onClick={handleNewTab}
             title="新建终端标签"
-            className="rounded p-1.5 text-slate-600 hover:bg-slate-200 hover:text-slate-900 disabled:opacity-40"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-[18px] w-[18px]" />
           </button>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {['nvidia-smi', 'df -h', 'ps aux', 'ls -la', 'free -h', 'clear'].map((cmd) => (
-            <button
-              key={cmd}
-              type="button"
-              disabled={!activeTabIsLive}
-              onClick={() => sendQuickCommand(cmd)}
-              className="hidden rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs font-medium text-slate-700 hover:border-blue-500 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 sm:inline-block"
-            >
-              {cmd}
-            </button>
-          ))}
         </div>
       </div>
 
       {/* Disconnected Tab Recovery Notice */}
       {activeTab && !activeTabIsLive && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[13px] text-amber-900">
-          <span>
-            该实例已断开，下方保留了断线前的完整训练日志；重开后将自动挂载 /content/workspace 持久工作区。
-          </span>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--accent-amber)]/25 bg-[var(--accent-amber-soft)] px-4 py-2 text-[13.5px] text-[var(--accent-amber)]">
+          <span>实例已断开，断线前的完整输出已保留；重开后将自动挂载持久工作区。</span>
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               disabled={relaunchingPreempted}
               onClick={() => void handleRelaunchFromTab(activeTab)}
-              className="inline-flex items-center gap-1 rounded bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-amber)] px-3 py-1 text-[12.5px] font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-60"
             >
               {relaunchingPreempted ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <RotateCcw className="h-3.5 w-3.5" />
               )}
-              一键重开并恢复工作区
+              一键重开并恢复
             </button>
             <button
               type="button"
               onClick={() => handleCloseTab(activeTab.id)}
-              className="rounded border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
+              className="glass-btn rounded-full px-3 py-1 text-[12.5px]"
             >
-              关闭此历史标签
+              关闭标签
             </button>
           </div>
         </div>
       )}
 
       {/* Terminal Body */}
-      <div className="relative min-h-0 flex-1 bg-[#0f192a]">
+      <div className="relative min-h-0 flex-1 bg-[var(--terminal-bg)] shadow-[var(--terminal-well-shadow)] transition-colors duration-200">
         {tabs.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center p-6 text-center text-sm text-slate-200">
+          <div className="flex h-full flex-col items-center justify-center gap-3.5 p-6 text-center text-[15px] text-[var(--text-muted)]">
+            <div className="glass-pill flex h-14 w-14 items-center justify-center rounded-2xl">
+              <TerminalIcon className="h-6 w-6 text-[var(--accent-primary)] opacity-85" />
+            </div>
             {accounts.length === 0 ? (
-              <p>请先点击左上角“登录 Google 账号”，授权后即可一键开卡并连接终端。</p>
+              <p>请先点击左上角「登录 Google」，授权后即可一键开卡并连接终端。</p>
             ) : !selectedRuntime ? (
-              <p>当前未连接 GPU/CPU 实例，点击顶部工具栏「+ A100 / + L4 / + T4 / + CPU」立即连接。</p>
+              <p>当前未连接实例，点击顶栏「+ 新建实例」或按 Ctrl+K 快速启动。</p>
             ) : (
               <button
                 type="button"
                 onClick={handleOpenPrimaryTab}
-                className="rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
+                className="glass-btn-primary rounded-full px-5 py-2.5 text-[14.5px] font-semibold"
               >
                 打开终端
               </button>
@@ -540,8 +589,8 @@ export const TerminalWorkspace: React.FC = () => {
               key={tab.id}
               tab={tab}
               active={tab.id === activeTabId}
+              theme={theme}
               runtimeLive={liveIds.has(tab.runtimeId)}
-              quickCommandSignal={quickSignal}
               closingTabIdsRef={closingTabIdsRef}
             />
           ))

@@ -281,6 +281,30 @@ export interface CodexIntegrationStatus {
   lastMcpTool: string | null;
 }
 
+export interface CapyMcpServerEntry {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+export interface CapyMcpConfig {
+  mcpServers: Record<string, CapyMcpServerEntry>;
+}
+
+export interface CapyIntegrationStatus {
+  configured: boolean;
+  configPath: string;
+  serverKey: string;
+  exePath: string;
+  bridgePath: string;
+  nodeCommand: string;
+  dataDir: string;
+  pathValid: boolean;
+  mcpConfig: CapyMcpConfig;
+  lastMcpCallAt: string | null;
+  lastMcpTool: string | null;
+}
+
 export interface BackgroundExecResult {
   runtimeId: string;
   command: string;

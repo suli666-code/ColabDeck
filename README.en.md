@@ -116,6 +116,12 @@ Exposed MCP tools:
 - **Terminal & Training**: `terminal_send`, `terminal_read`, `exec_background`, `watch_training`
 - **Drive & File Sync**: `mount_drive`, `continue_drive_auth`, `upload_local_path`, `download_to_local_path`, `list_remote_files`, `read_remote_file`, `write_remote_file`, `mutate_remote_path`
 
+### Capy Integration
+
+The desktop app automatically writes a Capy-importable MCP config to `%LOCALAPPDATA%\colab-deck\capy\colab-deck-mcp.json` (an `mcpServers` JSON with server key `colab-deck`). Use the toolbar's **接入 Capy** button or the tray's **重新生成 Capy MCP 导入配置** item to regenerate and copy it, then paste it into Capy under Settings → MCP & plugins → Add server → Advanced.
+
+The repository ships a `.agents/skills/colab-deck/SKILL.md` repository skill that Capy reads in device threads so its agent follows the ColabDeck workflow for runtimes, terminals, and training monitoring.
+
 ---
 
 ## Verification Commands

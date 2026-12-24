@@ -27,6 +27,7 @@ import { registerDriveRoutes } from './routes/drive.js';
 import { registerLedgerRoutes } from './routes/ledger.js';
 import { registerRuntimeRoutes } from './routes/runtimes.js';
 import { registerSettingsRoutes } from './routes/settings.js';
+import { CapyIntegrationService } from './services/capy-integration.js';
 import { CcuPollerService } from './services/ccu-poller.js';
 import { CodexIntegrationService } from './services/codex-integration.js';
 import { DriveSyncService } from './services/drive-sync.js';
@@ -68,6 +69,11 @@ export interface ServerAppOptions {
   webDistDir?: string;
   codexHome?: string;
   codexDefaults?: {
+    exePath?: string;
+    bridgePath?: string;
+    nodeCommand?: string;
+  };
+  capyDefaults?: {
     exePath?: string;
     bridgePath?: string;
     nodeCommand?: string;
@@ -161,7 +167,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
   const terminalBridge = new TerminalBridge({
     openTerminalUpstream: (runtimeId, handlers, options) =>
       getAdapter().openTerminalUpstream(runtimeId, handlers, options),
-    isRuntimeActive: (runtimeId) => Boolean(runtimeService.getRuntime(runtimeId)),
+    isRuntimeActive: (runtimeId) => runtimeService.getRuntime(runtimeId)?.status === 'connected',
     isWorkspaceReady: (runtimeId) => Boolean(runtimeService.getRuntime(runtimeId)?.workspaceReady),
     refreshRuntimeAuth: async (runtimeId) => {
       await runtimeService.refreshRuntimeConnection(runtimeId);
@@ -198,6 +204,14 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     defaultNodeCommand: options.codexDefaults?.nodeCommand,
   });
 
+  const capyIntegration = new CapyIntegrationService({
+    config,
+    eventBus,
+    defaultExePath: options.capyDefaults?.exePath,
+    defaultBridgePath: options.capyDefaults?.bridgePath,
+    defaultNodeCommand: options.capyDefaults?.nodeCommand,
+  });
+
   const triggerRuntimeReady = (rt: RuntimeInstance) => {
     if (!runtimeService.isBackgroundEnabled()) return;
     void telemetryService.fetchNow(rt.id, 'baseline').catch(() => undefined);
@@ -205,11 +219,11 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
   };
 
   runtimeService.setLifecycleHooks({
-    onBeforeDisconnect: async (runtimeId) => {
+    onBeforeDisconnect: async (runtimeId, info) => {
       driveSync.clearRuntime(runtimeId);
-      await getAdapter().onBeforeRuntimeDisconnect?.(runtimeId).catch(() => undefined);
       telemetryService.clearRuntime(runtimeId);
       terminalBridge.closeRuntimeTerminals(runtimeId);
+      await getAdapter().onBeforeRuntimeDisconnect?.(runtimeId, info).catch(() => undefined);
     },
     onTokenRefreshed: async (runtimeId) => {
       await terminalBridge.reconnectRuntime(runtimeId);
@@ -254,6 +268,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     const mcpTool = req.headers['x-colabdeck-mcp-tool'];
     if (typeof mcpTool === 'string' && mcpTool.trim()) {
       codexIntegration.recordMcpActivity(mcpTool.trim());
+      capyIntegration.recordMcpActivity(mcpTool.trim());
     }
   });
 
@@ -302,6 +317,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     trainingMonitor,
     localFileSync,
     codexIntegration,
+    capyIntegration,
     desktopHooks: options.desktopHooks,
   };
 
@@ -323,8 +339,9 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
   registerAutomationRoutes(fastify, ctx);
 
   fastify.get('/ws/events', { websocket: true }, (socket) => {
+    const MAX_EVENT_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
     const sendJson = (payload: unknown) => {
-      if (socket.readyState === 1) {
+      if (socket.readyState === 1 && socket.bufferedAmount < MAX_EVENT_WS_BUFFERED_BYTES) {
         socket.send(JSON.stringify(payload));
       }
     };
@@ -353,6 +370,10 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     '/ws/terminal/:runtimeId',
     { websocket: true },
     (socket, req) => {
+      if (runtimeService.getRuntime(req.params.runtimeId)?.status !== 'connected') {
+        socket.close(4001, 'runtime_not_connected');
+        return;
+      }
       const query = (req.query ?? {}) as { sessionId?: string };
       void terminalBridge.attachClient(req.params.runtimeId, socket, {
         sessionId: typeof query.sessionId === 'string' ? query.sessionId : undefined,

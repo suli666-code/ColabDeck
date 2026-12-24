@@ -1,6 +1,11 @@
 import { UpdateSettingsSchema } from '@colab-deck/shared';
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import type { AppContext } from '../context.js';
+
+const DesktopThemeSchema = z.object({
+  theme: z.enum(['dark', 'light']),
+});
 
 export function registerSettingsRoutes(fastify: FastifyInstance, ctx: AppContext): void {
   fastify.get('/api/settings', async () => {
@@ -26,5 +31,14 @@ export function registerSettingsRoutes(fastify: FastifyInstance, ctx: AppContext
     }
 
     return { settings };
+  });
+
+  fastify.post('/api/desktop/theme', async (req) => {
+    const parsed = DesktopThemeSchema.parse(req.body ?? {});
+    ctx.desktopHooks?.onThemeChanged?.(parsed.theme);
+    return {
+      ok: true,
+      frameless: Boolean(ctx.desktopHooks?.isFramelessWindow),
+    };
   });
 }

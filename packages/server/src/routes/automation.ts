@@ -1,5 +1,6 @@
 import {
   BackgroundExecSchema,
+  CapySyncSchema,
   CodexSyncSchema,
   LocalSyncDownloadSchema,
   LocalSyncUploadSchema,
@@ -120,6 +121,16 @@ export function registerAutomationRoutes(fastify: FastifyInstance, ctx: AppConte
   fastify.post('/api/codex/sync', async (req) => {
     const body = CodexSyncSchema.parse(req.body ?? {});
     const status = ctx.codexIntegration.syncConfig(body);
+    return { status };
+  });
+
+  fastify.get('/api/capy/status', async () => {
+    return { status: ctx.capyIntegration.getStatus() };
+  });
+
+  fastify.post('/api/capy/sync', async (req) => {
+    const body = CapySyncSchema.parse(req.body ?? {});
+    const status = ctx.capyIntegration.syncConfig(body);
     return { status };
   });
 

@@ -24,6 +24,7 @@ import {
   type HelperKernelManager,
   PERSISTENT_WORKSPACE_SETUP_PY,
 } from './helper-kernel.js';
+import { TMUX_MOUNT_GUARD_PY } from './kernel-scripts/tmux-py.js';
 import { assertDeletablePath, assertMutablePath, assertSafeRemotePath, assertValidEntryName } from './path-guard.js';
 import { ContentsDeleteError, ContentsHttpError, type RuntimeProxyClient } from './runtime-proxy.js';
 import {
@@ -83,7 +84,10 @@ export interface ColabBackendAdapter {
   probeDriveAuthReady?(runtimeId: string): Promise<boolean>;
   continueDriveAuth(runtimeId: string): Promise<void>;
   cancelDriveAuth(runtimeId: string): Promise<void>;
-  onBeforeRuntimeDisconnect?(runtimeId: string): Promise<void>;
+  onBeforeRuntimeDisconnect?(
+    runtimeId: string,
+    opts?: { driveMounted?: boolean; driveMountMethod?: DriveMountMethod },
+  ): Promise<void>;
 
   listFiles(params: {
     channel: DriveChannel;
@@ -196,6 +200,8 @@ export class LiveColabAdapter implements ColabBackendAdapter {
   private readonly kernels: HelperKernelManager;
   private readonly driveCredentials?: DriveCredentialManager;
   private readonly pendingDriveMounts = new Map<string, PendingLiveDriveMount>();
+  private readonly tmuxCleanupTimers = new Map<string, Set<NodeJS.Timeout>>();
+  private readonly terminalOpenedRuntimes = new Set<string>();
   private runtimeAuthResolver?: (runtimeId: string) => {
     accountId: string;
     endpoint: string;
@@ -304,14 +310,23 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     return this.v2.getRuntime(token, runtimeId);
   }
 
+  private clearTmuxCleanupTimers(runtimeId: string): void {
+    const timers = this.tmuxCleanupTimers.get(runtimeId);
+    if (!timers) return;
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    this.tmuxCleanupTimers.delete(runtimeId);
+  }
+
   async deleteRuntime(
     accountId: string,
     runtimeId: string,
-    proxyContext?: { baseUrl: string; proxyToken: string },
+    _proxyContext?: { baseUrl: string; proxyToken: string },
   ): Promise<void> {
     const token = await this.accounts.getValidAccessToken(accountId);
-    await this.kernels.close(runtimeId);
-    await this.v2.deleteRuntime(token, runtimeId, proxyContext);
+    await this.kernels.close(runtimeId, { skipRemoteDelete: true });
+    await this.v2.deleteRuntime(token, runtimeId);
   }
 
   async onRuntimeConnected(runtime: RuntimeInstance, proxyToken: string): Promise<void> {
@@ -328,8 +343,10 @@ export class LiveColabAdapter implements ColabBackendAdapter {
   }
 
   async onRuntimeDisconnected(runtimeId: string): Promise<void> {
+    this.clearTmuxCleanupTimers(runtimeId);
+    this.terminalOpenedRuntimes.delete(runtimeId);
     this.pendingDriveMounts.delete(runtimeId);
-    await this.kernels.close(runtimeId);
+    await this.kernels.close(runtimeId, { skipRemoteDelete: true });
   }
 
   async getTelemetry(runtimeId: string, mode: 'baseline' | 'deep'): Promise<TelemetrySnapshot> {
@@ -406,13 +423,24 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     await kernel.killProcess(pid, signal);
   }
 
-  async onBeforeRuntimeDisconnect(runtimeId: string): Promise<void> {
-    const kernel = this.kernels.get(runtimeId);
+  async onBeforeRuntimeDisconnect(
+    runtimeId: string,
+    opts?: { driveMounted?: boolean; driveMountMethod?: DriveMountMethod },
+  ): Promise<void> {
+    this.clearTmuxCleanupTimers(runtimeId);
+    this.terminalOpenedRuntimes.delete(runtimeId);
+    if (opts?.driveMounted === false || opts?.driveMountMethod === 'ocamlfuse') {
+      return;
+    }
+    const kernel = this.kernels.get?.(runtimeId);
     if (!kernel) return;
+    if (typeof kernel.isIdleOpen === 'function' && !kernel.isIdleOpen()) {
+      return;
+    }
     await Promise.race([
-      kernel.unmountManagedDrive(8000),
+      kernel.unmountManagedDrive(1800),
       new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 8500);
+        const t = setTimeout(resolve, 2000);
         t.unref?.();
       }),
     ]).catch(() => undefined);
@@ -479,6 +507,9 @@ export class LiveColabAdapter implements ColabBackendAdapter {
         fallbackReason = err instanceof Error ? err.message : String(err);
       } finally {
         releasePriority();
+        if (this.terminalOpenedRuntimes.has(runtimeId) && !kernel.isBusy?.()) {
+          void kernel.disableTmuxStatusBar?.().catch(() => undefined);
+        }
       }
     }
 
@@ -510,15 +541,20 @@ export class LiveColabAdapter implements ColabBackendAdapter {
       : undefined;
 
     const mountScript = [
-      'import os',
-      'from google.colab import drive',
-      'if os.path.ismount("/content/drive") or os.path.ismount("/content/drive/MyDrive"):',
-      '    print("DRIVE_ALREADY_MOUNTED")',
-      'else:',
-      '    drive.mount("/content/drive", force_remount=False, timeout_ms=180000)',
-      '    print("DRIVE_MOUNT_OK")',
-      PERSISTENT_WORKSPACE_SETUP_PY,
-      'print("WS_READY" if _colabdeck_setup_workspace() else "WS_SKIP")',
+      TMUX_MOUNT_GUARD_PY,
+      '_tmux_guard_stop = _colabdeck_start_tmux_status_guard()',
+      'try:',
+      '    import os',
+      '    from google.colab import drive',
+      '    if os.path.ismount("/content/drive") or os.path.ismount("/content/drive/MyDrive"):',
+      '        print("DRIVE_ALREADY_MOUNTED")',
+      '    else:',
+      '        drive.mount("/content/drive", force_remount=False, timeout_ms=180000)',
+      '        print("DRIVE_MOUNT_OK")',
+      ...PERSISTENT_WORKSPACE_SETUP_PY.split('\n').map((line) => (line ? `    ${line}` : '')),
+      '    print("WS_READY" if _colabdeck_setup_workspace() else "WS_SKIP")',
+      'finally:',
+      '    _tmux_guard_stop.set()',
     ].join('\n');
 
     return new Promise<'mounted' | 'auth_required'>((resolve, reject) => {
@@ -958,14 +994,50 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     const { baseUrl, proxyToken } = this.getRuntimeProxyAuth(runtimeId);
     const kernel = this.kernels.getOrCreate(runtimeId, baseUrl, proxyToken);
 
+    this.terminalOpenedRuntimes.add(runtimeId);
+
+    // Colab may create or reattach tmux after the TTY handshake. Apply the
+    // display option after every terminal path, including restored terminals.
+    const scheduleTmuxCleanup = (delayMs: number, retriesLeft: number) => {
+      let timers = this.tmuxCleanupTimers.get(runtimeId);
+      if (!timers) {
+        timers = new Set();
+        this.tmuxCleanupTimers.set(runtimeId, timers);
+      }
+      const timer = setTimeout(() => {
+        const currentTimers = this.tmuxCleanupTimers.get(runtimeId);
+        currentTimers?.delete(timer);
+        if (currentTimers && currentTimers.size === 0) {
+          this.tmuxCleanupTimers.delete(runtimeId);
+        }
+        if (kernel.isBusy?.()) {
+          if (retriesLeft > 0) {
+            scheduleTmuxCleanup(3000, retriesLeft - 1);
+          }
+          return;
+        }
+        void Promise.resolve(kernel.disableTmuxStatusBar())
+          .then((res) => {
+            if (res && typeof res === 'object' && res.clients === 0 && retriesLeft > 0) {
+              scheduleTmuxCleanup(2500, Math.min(retriesLeft - 1, 4));
+            }
+          })
+          .catch(() => undefined);
+      }, delayMs);
+      timer.unref?.();
+      timers.add(timer);
+    };
+
     if (options?.ephemeral) {
       try {
-        return await createJupyterTerminalUpstream({
+        const upstream = await createJupyterTerminalUpstream({
           baseUrl,
           proxyToken,
           cwd: options.initialCwd,
           handlers,
         });
+        scheduleTmuxCleanup(0, 20);
+        return upstream;
       } catch {
         // Fallback to /colab/tty with tmux client isolation if Jupyter Terminado is disabled
       }
@@ -1019,6 +1091,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
           }
         }
         void kernel.disableTmuxStatusBar().catch(() => undefined);
+        scheduleTmuxCleanup(1200, 20);
       }
 
       if (!isolated) {
@@ -1043,22 +1116,12 @@ export class LiveColabAdapter implements ColabBackendAdapter {
           t.unref?.();
         }),
       ]);
+    } else if (typeof kernel.waitForTmuxPreconfigured === 'function') {
+      await kernel.waitForTmuxPreconfigured(2200);
     }
 
     const upstream = await createLiveColabTtyUpstream({ baseUrl, proxyToken, handlers });
-    const scheduleTmuxCleanup = (delayMs: number, retriesLeft: number) => {
-      const timer = setTimeout(() => {
-        if (kernel.isBusy?.()) {
-          if (retriesLeft > 0) {
-            scheduleTmuxCleanup(3000, retriesLeft - 1);
-          }
-          return;
-        }
-        void kernel.disableTmuxStatusBar().catch(() => undefined);
-      }, delayMs);
-      timer.unref?.();
-    };
-    scheduleTmuxCleanup(kernel.isBusy?.() ? 3500 : 1200, 3);
+    scheduleTmuxCleanup(kernel.isBusy?.() ? 3500 : 1200, 20);
     return upstream;
   }
 

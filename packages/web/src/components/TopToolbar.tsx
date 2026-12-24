@@ -1,27 +1,131 @@
-import type { AcceleratorModel } from '@colab-deck/shared';
+import {
+  type AcceleratorModel,
+  REFERENCE_CCU_RATES,
+  type RuntimeInstance,
+} from '@colab-deck/shared';
 import {
   Bot,
   ChevronDown,
-  Cpu,
   HardDrive,
   Loader2,
+  Moon,
   PanelBottom,
   PanelLeft,
+  Plug,
   Plus,
   Receipt,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
+  Sun,
   UserPlus,
-  Wifi,
-  WifiOff,
   X,
 } from 'lucide-react';
-import React, { useState } from 'react';
+import { motion } from 'motion/react';
+import React, { useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import { useColabDeck } from '../api/ColabDeckContext';
+import {
+  dismissPreemptedNotice,
+  pushToast,
+  refreshAll,
+  refreshCcu,
+  relaunchPreemptedRuntime,
+  setCapyStatus,
+  setCodexStatus,
+  setSelectedRuntimeId,
+  toggleTheme,
+  useAccounts,
+  useActiveAccount,
+  useCapyStatus,
+  useCodexStatus,
+  usePreemptedNotice,
+  useRelaunchingPreempted,
+  useRuntimeKeepAlive,
+  useRuntimes,
+  useSelectedRuntimeId,
+  useTheme,
+  useWsConnected,
+} from '../store/workbenchStore';
+import { GlassPopover } from '../ui/GlassPopover';
+import { handleLiquidPointerMove } from '../ui/liquidSheen';
 import { balanceStatus, formatBalance } from './ccu';
+
+const QUICK_SPECS: Array<{ acc: AcceleratorModel; desc: string }> = [
+  { acc: 'A100', desc: '旗舰训练' },
+  { acc: 'L4', desc: '均衡性价比' },
+  { acc: 'T4', desc: '轻量推理' },
+  { acc: 'CPU', desc: '数据预处理' },
+];
+
+const RuntimePill: React.FC<{
+  runtime: RuntimeInstance;
+  active: boolean;
+  busyClosing: boolean;
+  onSelect: () => void;
+  onClose: (e: React.MouseEvent) => void;
+}> = ({ runtime, active, busyClosing, onSelect, onClose }) => {
+  const keepAliveActive = useRuntimeKeepAlive(runtime.id);
+  const isExternal = runtime.ownership === 'external';
+  const isReleasing = busyClosing || runtime.status === 'releasing';
+
+  return (
+    <div
+      onClick={onSelect}
+      className={`group relative flex h-[30px] shrink-0 cursor-pointer items-center gap-2 rounded-full px-3 text-[13.5px] transition-colors ${
+        active
+          ? 'font-semibold text-[var(--text-primary)]'
+          : 'text-[var(--text-secondary)] hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)]'
+      }`}
+    >
+      {active && (
+        <motion.span
+          layoutId="active-runtime-pill"
+          transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+          className="pointer-events-none absolute inset-0 rounded-full border border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] shadow-[var(--glass-highlight-sm)]"
+        />
+      )}
+      <span className="relative z-10 flex items-center gap-2">
+        <span
+          className={`h-2 w-2 rounded-full ${
+            runtime.status === 'releasing'
+              ? 'animate-pulse bg-[var(--text-muted)]'
+              : isExternal
+                ? 'bg-[var(--accent-amber)]'
+                : 'bg-[var(--accent-emerald)] shadow-[0_0_10px_var(--accent-emerald)]'
+          }`}
+        />
+        <span className="tracking-tight">{runtime.accelerator}</span>
+        {(runtime.workspaceReady || runtime.driveMounted) && (
+          <HardDrive
+            className="h-3.5 w-3.5 text-[var(--accent-emerald)] opacity-90"
+            aria-label="工作区已挂载"
+          />
+        )}
+        {keepAliveActive && (
+          <ShieldCheck
+            className="h-3.5 w-3.5 text-[var(--accent-primary)]"
+            aria-label="智能保活中"
+          />
+        )}
+        <button
+          type="button"
+          title={isExternal ? '释放外部实例' : '释放实例'}
+          disabled={isReleasing}
+          onClick={onClose}
+          className="ml-0.5 rounded-full p-0.5 text-[var(--text-muted)] opacity-65 transition hover:bg-[var(--accent-rose-soft)] hover:text-[var(--accent-rose)] group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-100"
+        >
+          {isReleasing ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-rose)]" />
+          ) : (
+            <X className="h-3.5 w-3.5" />
+          )}
+        </button>
+      </span>
+    </div>
+  );
+};
 
 export const TopToolbar: React.FC<{
   showSidebar: boolean;
@@ -31,6 +135,7 @@ export const TopToolbar: React.FC<{
   onOpenAccounts: () => void;
   onOpenLedger: () => void;
   onOpenLaunch: () => void;
+  onOpenCommandPalette: () => void;
 }> = ({
   showSidebar,
   onToggleSidebar,
@@ -39,27 +144,29 @@ export const TopToolbar: React.FC<{
   onOpenAccounts,
   onOpenLedger,
   onOpenLaunch,
+  onOpenCommandPalette,
 }) => {
-  const {
-    accounts,
-    activeAccount,
-    runtimes,
-    selectedRuntimeId,
-    setSelectedRuntimeId,
-    telemetryByRuntime,
-    preemptedNotice,
-    relaunchingPreempted,
-    dismissPreemptedNotice,
-    relaunchPreemptedRuntime,
-    wsConnected,
-    codexStatus,
-    setCodexStatus,
-    refreshAll,
-    refreshCcu,
-    pushToast,
-  } = useColabDeck();
+  const accounts = useAccounts();
+  const activeAccount = useActiveAccount();
+  const runtimes = useRuntimes();
+  const selectedRuntimeId = useSelectedRuntimeId();
+  const preemptedNotice = usePreemptedNotice();
+  const relaunchingPreempted = useRelaunchingPreempted();
+  const wsConnected = useWsConnected();
+  const codexStatus = useCodexStatus();
+  const capyStatus = useCapyStatus();
+  const theme = useTheme();
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [launchMenuOpen, setLaunchMenuOpen] = useState(false);
+  const [mcpMenuOpen, setMcpMenuOpen] = useState(false);
+  const launchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mcpBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const isElectron = useMemo(
+    () => typeof navigator !== 'undefined' && navigator.userAgent.includes('Electron/'),
+    [],
+  );
 
   const handleQuickOAuth = async () => {
     setBusyKey('oauth');
@@ -93,6 +200,7 @@ export const TopToolbar: React.FC<{
   };
 
   const handleQuickConnect = async (acc: AcceleratorModel) => {
+    setLaunchMenuOpen(false);
     setBusyKey(`connect-${acc}`);
     try {
       const res = await api.connectRuntime({
@@ -114,22 +222,13 @@ export const TopToolbar: React.FC<{
 
   const handleCloseRuntime = async (e: React.MouseEvent, runtimeId: string) => {
     e.stopPropagation();
+    if (busyKey === `close-${runtimeId}`) return;
     setBusyKey(`close-${runtimeId}`);
     try {
-      await api.disconnectRuntime(runtimeId, 'manual_release');
-      pushToast('info', '已释放实例并结算账单');
+      await api.disconnectRuntime(runtimeId);
+      pushToast('info', '实例已释放');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : '释放失败');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRefreshAll = async () => {
-    setBusyKey('refresh');
-    try {
-      await refreshCcu();
-      await refreshAll();
     } finally {
       setBusyKey(null);
     }
@@ -140,168 +239,159 @@ export const TopToolbar: React.FC<{
     try {
       const res = await api.syncCodex();
       setCodexStatus(res.status);
-      if (res.status.pathValid && res.status.skillInstalled) {
-        pushToast('success', '已重新校准本机 Codex MCP 与 Skill 配置');
-      } else {
-        pushToast('warning', 'Codex 配置已写入，但部分路径校验未通过，请在打包版 exe 中运行');
-      }
+      pushToast('success', `Codex MCP 已绑定 (${res.status.configPath})`);
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : '校准 Codex 接入失败');
+      pushToast('error', err instanceof Error ? err.message : '同步 Codex 配置失败');
     } finally {
       setBusyKey(null);
     }
   };
 
-  const codexReady = Boolean(
-    codexStatus?.configured && codexStatus.pathValid && codexStatus.skillInstalled,
-  );
-  const codexTooltip = codexStatus
-    ? [
-        `配置: ${codexStatus.configPath}`,
-        `Skill: ${codexStatus.skillInstalled ? '已安装' : '未安装'}`,
-        `路径校验: ${codexStatus.pathValid ? '通过' : '需校准'}`,
-        codexStatus.lastMcpTool
-          ? `最近调用: ${codexStatus.lastMcpTool} (${new Date(codexStatus.lastMcpCallAt || '').toLocaleTimeString()})`
-          : '点击可重新校准 ~/.codex 配置',
-      ].join('\n')
-    : '点击校准本机 Codex MCP 配置';
+  const handleSyncCapy = async () => {
+    setBusyKey('capy');
+    try {
+      const res = await api.syncCapy();
+      setCapyStatus(res.status);
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(res.status.mcpConfig, null, 2));
+        copied = true;
+      } catch {
+        // Clipboard permission optional
+      }
+      pushToast(
+        'success',
+        copied
+          ? 'Capy MCP 配置已复制到剪贴板，可在 Capy 设置中粘贴导入'
+          : 'Capy MCP 配置已生成',
+      );
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : '生成 Capy 配置失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRefreshAll = async () => {
+    setBusyKey('refresh');
+    try {
+      await refreshAll();
+      await refreshCcu(true);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const codexReady = Boolean(codexStatus?.configured && codexStatus.pathValid);
+  const capyReady = Boolean(capyStatus?.configured && capyStatus.pathValid);
+  const capyConnected = Boolean(capyStatus?.lastMcpTool);
+  const anyMcpReady = codexReady || capyConnected || capyReady;
 
   return (
-    <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 text-sm text-slate-900 select-none">
-      {/* Left: Brand & Account Status */}
-      <div className="flex min-w-0 items-center gap-2.5">
-        <div className="flex items-center gap-2 pr-1">
-          <div className="flex h-7 w-7 items-center justify-center rounded bg-blue-600 text-white">
-            <Cpu className="h-4 w-4" />
-          </div>
-          <span className="text-base font-bold tracking-tight text-slate-900">ColabDeck</span>
+    <header
+      className={`app-drag-region relative z-30 flex h-[52px] shrink-0 items-center justify-between gap-2.5 px-3.5 select-none ${
+        isElectron ? 'pr-[148px]' : ''
+      }`}
+    >
+      {/* Left: Brand + Account Liquid Capsule */}
+      <div className="app-no-drag flex min-w-0 shrink-0 items-center gap-2.5">
+        <div className="flex items-center gap-2.5 pr-1">
+          <span className="text-[16px] font-bold tracking-tight text-[var(--text-primary)]">
+            ColabDeck
+          </span>
           <span
             title={wsConnected ? '事件通道在线' : '重连中'}
-            className={wsConnected ? 'text-emerald-600' : 'text-rose-600'}
-          >
-            {wsConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-          </span>
+            className={`h-2 w-2 rounded-full transition-colors ${
+              wsConnected
+                ? 'bg-[var(--accent-emerald)] shadow-[0_0_10px_var(--accent-emerald)]'
+                : 'animate-pulse bg-[var(--accent-rose)]'
+            }`}
+          />
         </div>
-
-        <div className="h-5 w-px bg-slate-200" />
 
         {accounts.length === 0 ? (
           <button
             type="button"
             disabled={busyKey === 'oauth'}
-            onClick={handleQuickOAuth}
-            className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-3 py-1.5 text-[13px] font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            onClick={() => void handleQuickOAuth()}
+            className="glass-btn-primary inline-flex h-[38px] items-center gap-2 rounded-full px-4 text-[14px] font-semibold disabled:opacity-60"
           >
-            <UserPlus className="h-3.5 w-3.5" />
-            {busyKey === 'oauth' ? '等待 Google 授权...' : '登录 Google 账号'}
+            <UserPlus className="h-[18px] w-[18px]" />
+            {busyKey === 'oauth' ? '等待授权...' : '登录 Google'}
           </button>
         ) : (
           <button
             type="button"
             onClick={onOpenAccounts}
-            className="inline-flex items-center gap-2 rounded border border-slate-300 bg-slate-50 px-3 py-1 text-[13px] text-slate-800 hover:border-blue-500 hover:bg-blue-50/50"
+            onPointerMove={handleLiquidPointerMove}
+            className="glass-btn liquid-sheen inline-flex h-[38px] items-center gap-2.5 rounded-full px-3.5 text-[14px]"
           >
-            <span className="max-w-[180px] truncate font-medium text-slate-900">
-              {activeAccount?.email}
+            <span className="max-w-[140px] truncate font-semibold text-[var(--text-primary)]">
+              {activeAccount?.email?.split('@')[0] ?? '账号'}
             </span>
-            <span className="rounded bg-blue-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-blue-800">
+            <span className="rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 font-mono text-[12.5px] font-semibold text-[var(--accent-primary)]">
               {activeAccount?.ccu?.subscriptionTier ?? 'NONE'}
             </span>
             <span
               title={balanceStatus(activeAccount)}
-              className={`font-mono font-semibold ${activeAccount?.ccuRefreshError ? 'text-amber-700' : 'text-emerald-700'}`}
+              className={`font-mono text-[13.5px] font-bold ${
+                activeAccount?.ccuRefreshError
+                  ? 'text-[var(--accent-amber)]'
+                  : 'text-[var(--accent-emerald)]'
+              }`}
             >
               {formatBalance(activeAccount)}
             </span>
-            {activeAccount?.ccu && !activeAccount.ccuRefreshError && activeAccount.ccu.consumptionRateHourly > 0 && (
-              <span className="font-mono font-semibold text-amber-700">
-                -{activeAccount.ccu.consumptionRateHourly}/h
-              </span>
-            )}
-            <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
+            {activeAccount?.ccu &&
+              !activeAccount.ccuRefreshError &&
+              activeAccount.ccu.consumptionRateHourly > 0 && (
+                <span className="hidden font-mono text-[12.5px] font-semibold text-[var(--accent-amber)] xl:inline">
+                  -{activeAccount.ccu.consumptionRateHourly}/h
+                </span>
+              )}
+            <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
           </button>
         )}
       </div>
 
-      {/* Center: Session Tabs + One-Click GPU Launch */}
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto px-2">
-        {runtimes.map((rt) => {
-          const active = rt.id === selectedRuntimeId;
-          const isExternal = rt.ownership === 'external';
-          const ticks = telemetryByRuntime[rt.id];
-          const latestTele = ticks && ticks.length > 0 ? ticks[ticks.length - 1] : null;
-          return (
-            <div
-              key={rt.id}
-              onClick={() => setSelectedRuntimeId(rt.id)}
-              className={`group flex shrink-0 cursor-pointer items-center gap-1.5 rounded border px-3 py-1 text-[13px] transition ${
-                active
-                  ? 'border-blue-500 bg-blue-50 text-slate-900 shadow-2xs'
-                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  rt.status === 'releasing'
-                    ? 'bg-slate-400 animate-pulse'
-                    : isExternal
-                      ? 'bg-amber-500'
-                      : 'bg-emerald-500'
-                }`}
+      {/* Center: Floating Runtime Capsule Strip + Unified Launch */}
+      <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
+        {runtimes.length > 0 && (
+          <div className="app-no-drag glass-pill flex h-[38px] max-w-full min-w-0 items-center gap-1 overflow-x-auto rounded-full px-1">
+            {runtimes.map((rt) => (
+              <RuntimePill
+                key={rt.id}
+                runtime={rt}
+                active={rt.id === selectedRuntimeId}
+                busyClosing={busyKey === `close-${rt.id}`}
+                onSelect={() => setSelectedRuntimeId(rt.id)}
+                onClose={(e) => void handleCloseRuntime(e, rt.id)}
               />
-              <span className="font-semibold">{rt.accelerator}</span>
-              <span className="max-w-[120px] truncate font-mono text-xs text-slate-600">
-                {isExternal ? '外部·' : ''}
-                {rt.endpoint || rt.id}
-              </span>
-              {(rt.workspaceReady || rt.driveMounted) && (
-                <span title="云盘持久工作区 /content/workspace 已就绪" className="text-emerald-600">
-                  <HardDrive className="h-3.5 w-3.5" />
-                </span>
-              )}
-              {latestTele?.keepAliveActive && (
-                <span
-                  title="检测到训练负载，智能保活已开启"
-                  className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-medium text-emerald-800"
-                >
-                  <ShieldCheck className="h-3 w-3" />
-                  保活中
-                </span>
-              )}
-              <button
-                type="button"
-                title={isExternal ? '释放外部实例' : '释放实例'}
-                disabled={busyKey === `close-${rt.id}`}
-                onClick={(e) => void handleCloseRuntime(e, rt.id)}
-                className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-rose-100 hover:text-rose-700"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          );
-        })}
+            ))}
+          </div>
+        )}
 
         {preemptedNotice && (
-          <div className="flex shrink-0 items-center gap-1.5 rounded border border-amber-400 bg-amber-50 px-2.5 py-1 text-[13px] text-amber-900">
+          <div className="app-no-drag flex h-[38px] shrink-0 items-center gap-2 rounded-full border border-[var(--accent-amber)]/40 bg-[var(--accent-amber-soft)] px-3.5 text-[13.5px] text-[var(--accent-amber)] backdrop-blur-xl">
             <span className="font-semibold">{preemptedNotice.accelerator} 已断开</span>
             <button
               type="button"
               disabled={relaunchingPreempted}
               onClick={() => void relaunchPreemptedRuntime()}
-              className="inline-flex items-center gap-1 rounded bg-amber-600 px-2 py-0.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+              className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-amber)] px-2.5 py-0.5 text-[12.5px] font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-60"
             >
               {relaunchingPreempted ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <RotateCcw className="h-3 w-3" />
+                <RotateCcw className="h-3.5 w-3.5" />
               )}
-              一键重开并恢复工作区
+              恢复
             </button>
             <button
               type="button"
               title="忽略提示"
               onClick={() => dismissPreemptedNotice(preemptedNotice.runtimeId)}
-              className="rounded p-0.5 text-amber-700 hover:bg-amber-200/70 hover:text-amber-950"
+              className="rounded-full p-0.5 opacity-75 hover:opacity-100"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -309,62 +399,180 @@ export const TopToolbar: React.FC<{
         )}
 
         {accounts.length > 0 && (
-          <div className="flex shrink-0 items-center gap-1.5 pl-1">
-            {(['A100', 'L4', 'T4', 'CPU'] as AcceleratorModel[]).map((acc) => (
-              <button
-                key={acc}
-                type="button"
-                disabled={busyKey !== null}
-                onClick={() => void handleQuickConnect(acc)}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-[13px] font-medium text-slate-800 hover:border-blue-500 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50"
-              >
-                <Plus className="h-3.5 w-3.5 text-blue-600" />
-                {acc}
-              </button>
-            ))}
+          <div className="app-no-drag relative shrink-0">
             <button
+              ref={launchBtnRef}
               type="button"
-              onClick={onOpenLaunch}
-              title="高级开机选项（High-MEM / 降级链）"
-              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-slate-600 hover:border-blue-500 hover:bg-blue-50 hover:text-blue-700"
+              disabled={busyKey?.startsWith('connect-')}
+              onClick={() => setLaunchMenuOpen((v) => !v)}
+              onPointerMove={handleLiquidPointerMove}
+              className="glass-btn liquid-sheen inline-flex h-[38px] items-center gap-1.5 rounded-full px-3.5 text-[14px] font-semibold"
             >
-              <SlidersHorizontal className="h-4 w-4" />
+              {busyKey?.startsWith('connect-') ? (
+                <Loader2 className="h-[18px] w-[18px] animate-spin text-[var(--accent-primary)]" />
+              ) : (
+                <Plus className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
+              )}
+              <span>新建实例</span>
             </button>
+
+            <GlassPopover
+              open={launchMenuOpen}
+              onClose={() => setLaunchMenuOpen(false)}
+              anchorRef={launchBtnRef}
+              className="w-72"
+            >
+              <div className="px-2 pb-2 pt-1 text-[12.5px] font-medium text-[var(--text-muted)]">
+                一键连接加速器
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {QUICK_SPECS.map((item) => (
+                  <button
+                    key={item.acc}
+                    type="button"
+                    onPointerMove={handleLiquidPointerMove}
+                    onClick={() => void handleQuickConnect(item.acc)}
+                    className="glass-card-interactive liquid-sheen flex flex-col items-start rounded-2xl px-3 py-2.5 text-left"
+                  >
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <span className="text-[15px] font-bold text-[var(--text-primary)]">
+                        {item.acc}
+                      </span>
+                      <span className="font-mono text-[12px] font-medium text-[var(--accent-primary)]">
+                        {REFERENCE_CCU_RATES[item.acc]}/h
+                      </span>
+                    </div>
+                    <span className="mt-0.5 text-[12.5px] text-[var(--text-muted)]">
+                      {item.desc}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2.5 border-t border-[var(--divider)] pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLaunchMenuOpen(false);
+                    onOpenLaunch();
+                  }}
+                  className="flex w-full items-center justify-between rounded-2xl px-3 py-2 text-[13.5px] text-[var(--text-secondary)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span className="inline-flex items-center gap-2 font-medium">
+                    <SlidersHorizontal className="h-4 w-4" />
+                    高级开卡选项
+                  </span>
+                  <span className="text-[12px] text-[var(--text-muted)]">降级 / 高内存</span>
+                </button>
+              </div>
+            </GlassPopover>
           </div>
         )}
       </div>
 
-      {/* Right: Codex Status, Ledger, Refresh, Layout Toggles */}
-      <div className="flex shrink-0 items-center gap-2">
+      {/* Right: Utility Liquid Capsule Cluster */}
+      <div className="app-no-drag flex shrink-0 items-center gap-1.5">
         <button
           type="button"
-          title={codexTooltip}
-          disabled={busyKey === 'codex'}
-          onClick={() => void handleSyncCodex()}
-          className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[13px] font-medium disabled:opacity-60 ${
-            codexReady
-              ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:border-emerald-500 hover:bg-emerald-100'
-              : 'border-amber-300 bg-amber-50 text-amber-800 hover:border-amber-500 hover:bg-amber-100'
-          }`}
+          onClick={onOpenCommandPalette}
+          onPointerMove={handleLiquidPointerMove}
+          title="打开命令面板 (Ctrl+K)"
+          className="glass-btn liquid-sheen hidden h-[38px] items-center gap-2 rounded-full px-3.5 text-[13.5px] text-[var(--text-muted)] lg:inline-flex"
         >
-          {busyKey === 'codex' ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <span
-              className={`h-2 w-2 rounded-full ${codexReady ? 'bg-emerald-500' : 'bg-amber-500'}`}
-            />
-          )}
-          <Bot className="h-3.5 w-3.5" />
-          <span>{codexReady ? 'Codex 已接入' : '绑定 Codex'}</span>
+          <Search className="h-4 w-4" />
+          <span className="font-mono text-[12.5px]">Ctrl K</span>
         </button>
+
+        {/* Aggregated MCP Status */}
+        <div className="relative">
+          <button
+            ref={mcpBtnRef}
+            type="button"
+            onClick={() => setMcpMenuOpen((v) => !v)}
+            onPointerMove={handleLiquidPointerMove}
+            title="AI Agent / MCP 集成"
+            className="glass-btn liquid-sheen inline-flex h-[38px] items-center gap-2 rounded-full px-3.5 text-[13.5px] font-semibold"
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                anyMcpReady ? 'bg-[var(--accent-emerald)]' : 'bg-[var(--accent-amber)]'
+              }`}
+            />
+            <span className="text-[var(--text-secondary)]">MCP</span>
+          </button>
+
+          <GlassPopover
+            open={mcpMenuOpen}
+            onClose={() => setMcpMenuOpen(false)}
+            anchorRef={mcpBtnRef}
+            align="right"
+            className="w-72 space-y-2"
+          >
+            <div className="px-2 pt-1 text-[12.5px] font-medium text-[var(--text-muted)]">
+              本地 AI 助手桥接
+            </div>
+            <button
+              type="button"
+              disabled={busyKey === 'codex'}
+              onPointerMove={handleLiquidPointerMove}
+              onClick={() => void handleSyncCodex()}
+              className="glass-card-interactive liquid-sheen flex w-full items-center justify-between rounded-2xl px-3.5 py-2.5 text-left text-[14px]"
+            >
+              <span className="inline-flex items-center gap-2.5">
+                {busyKey === 'codex' ? (
+                  <Loader2 className="h-[18px] w-[18px] animate-spin" />
+                ) : (
+                  <Bot className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
+                )}
+                <span className="font-semibold text-[var(--text-primary)]">Codex</span>
+              </span>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[12px] font-semibold ${
+                  codexReady
+                    ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
+                    : 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
+                }`}
+              >
+                {codexReady ? '已同步' : '绑定'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busyKey === 'capy'}
+              onPointerMove={handleLiquidPointerMove}
+              onClick={() => void handleSyncCapy()}
+              className="glass-card-interactive liquid-sheen flex w-full items-center justify-between rounded-2xl px-3.5 py-2.5 text-left text-[14px]"
+            >
+              <span className="inline-flex items-center gap-2.5">
+                {busyKey === 'capy' ? (
+                  <Loader2 className="h-[18px] w-[18px] animate-spin" />
+                ) : (
+                  <Plug className="h-[18px] w-[18px] text-[var(--accent-emerald)]" />
+                )}
+                <span className="font-semibold text-[var(--text-primary)]">Capy</span>
+              </span>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[12px] font-semibold ${
+                  capyConnected
+                    ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
+                    : capyReady
+                      ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
+                }`}
+              >
+                {capyConnected ? '已接入' : capyReady ? '复制' : '导入'}
+              </span>
+            </button>
+          </GlassPopover>
+        </div>
 
         <button
           type="button"
           onClick={onOpenLedger}
-          className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1 text-[13px] font-medium text-slate-800 hover:border-blue-500 hover:bg-blue-50"
+          title="算力账单"
+          className="glass-btn flex h-[38px] w-[38px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--accent-emerald)]"
         >
-          <Receipt className="h-4 w-4 text-emerald-600" />
-          账单
+          <Receipt className="h-[18px] w-[18px]" />
         </button>
 
         <button
@@ -372,37 +580,58 @@ export const TopToolbar: React.FC<{
           title="同步算力与实例"
           disabled={busyKey === 'refresh'}
           onClick={() => void handleRefreshAll()}
-          className="rounded border border-slate-300 bg-white p-1.5 text-slate-700 hover:border-blue-500 hover:text-slate-900"
+          className="glass-btn flex h-[38px] w-[38px] items-center justify-center rounded-full text-[var(--text-secondary)]"
         >
-          <RefreshCw className={`h-4 w-4 ${busyKey === 'refresh' ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`h-[18px] w-[18px] ${busyKey === 'refresh' ? 'animate-spin' : ''}`} />
         </button>
-
-        <div className="h-5 w-px bg-slate-200" />
 
         <button
           type="button"
-          title="显示/隐藏左侧监控"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? '切换浅色冰晶主题' : '切换深色液态玻璃主题'}
+          className="glass-btn flex h-[38px] w-[38px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
+        >
+          <motion.span
+            key={theme}
+            initial={{ rotate: -45, opacity: 0.4, scale: 0.8 }}
+            animate={{ rotate: 0, opacity: 1, scale: 1 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 24 }}
+            className="block"
+          >
+            {theme === 'dark' ? (
+              <Sun className="h-[18px] w-[18px]" />
+            ) : (
+              <Moon className="h-[18px] w-[18px]" />
+            )}
+          </motion.span>
+        </button>
+
+        <div className="mx-0.5 h-5 w-px bg-[var(--divider)]" />
+
+        <button
+          type="button"
+          title="显示/隐藏监控岛"
           onClick={onToggleSidebar}
-          className={`rounded border p-1.5 ${
+          className={`flex h-[38px] w-[38px] items-center justify-center rounded-full transition ${
             showSidebar
-              ? 'border-blue-500 bg-blue-50 text-blue-700'
-              : 'border-slate-300 bg-white text-slate-500 hover:text-slate-800'
+              ? 'border border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] text-[var(--accent-primary)] shadow-[var(--glass-highlight-sm)]'
+              : 'glass-btn text-[var(--text-muted)]'
           }`}
         >
-          <PanelLeft className="h-4 w-4" />
+          <PanelLeft className="h-[18px] w-[18px]" />
         </button>
 
         <button
           type="button"
-          title="显示/隐藏底部文件管理"
+          title="显示/隐藏文件管理坞"
           onClick={onToggleFiles}
-          className={`rounded border p-1.5 ${
+          className={`flex h-[38px] w-[38px] items-center justify-center rounded-full transition ${
             showFiles
-              ? 'border-blue-500 bg-blue-50 text-blue-700'
-              : 'border-slate-300 bg-white text-slate-500 hover:text-slate-800'
+              ? 'border border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] text-[var(--accent-primary)] shadow-[var(--glass-highlight-sm)]'
+              : 'glass-btn text-[var(--text-muted)]'
           }`}
         >
-          <PanelBottom className="h-4 w-4" />
+          <PanelBottom className="h-[18px] w-[18px]" />
         </button>
       </div>
     </header>

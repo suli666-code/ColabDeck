@@ -1,5 +1,15 @@
 # 更新日志
 
+## 2026-12-23
+
+### Capy 接入
+
+- 新增 `CapyIntegrationService` 与 `/api/capy/status`、`/api/capy/sync` 接口，生成 Capy 可直接导入的 `mcpServers` JSON 配置（服务 Key `colab-deck`，复用本机 `ColabDeck.exe` 的 `ELECTRON_RUN_AS_NODE` 模式运行 `mcp-bridge.cjs`）。
+- 桌面端打包运行时自动生成 `%LOCALAPPDATA%\colab-deck\capy\colab-deck-mcp.json`，托盘菜单支持重新生成并提示文件位置。
+- 工作台工具栏新增「接入 Capy」按钮，一键生成并复制 MCP 配置，通过 MCP 活动事件实时显示最近调用工具。
+- 新增 `.agents/skills/colab-deck/SKILL.md` 仓库技能，供 Capy 等代理按 ColabDeck 工作流操控算力、终端与训练监控。
+- 增加 Capy 导入配置生成与路径校验的单元测试。
+
 ## 2026-12-17
 
 ### Google Drive 自动挂载
