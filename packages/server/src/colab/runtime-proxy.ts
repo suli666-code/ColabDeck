@@ -84,6 +84,7 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export interface RuntimeResourcesPayload {
+  cpuUtilizationPct?: number;
   ramUsedMb: number;
   ramTotalMb: number;
   diskUsedGb: number;
@@ -112,6 +113,8 @@ export class RuntimeProxyClient {
     }
     const bodyText = await res.text();
     const raw = parseColabJson<{
+      cpuUtil?: number;
+      cpu?: { util?: number; utilizationPct?: number };
       memory?: { totalBytes?: number; freeBytes?: number; usedBytes?: number };
       ram?: { totalBytes?: number; usedBytes?: number };
       disks?: Array<{
@@ -125,6 +128,11 @@ export class RuntimeProxyClient {
 
     const mb = 1024 * 1024;
     const gb = 1024 * 1024 * 1024;
+    const rawCpuUtil = raw.cpuUtil ?? raw.cpu?.utilizationPct ?? raw.cpu?.util;
+    const cpuUtilizationPct =
+      typeof rawCpuUtil === 'number' && Number.isFinite(rawCpuUtil)
+        ? Math.max(0, Math.min(100, Math.round(rawCpuUtil)))
+        : undefined;
     const totalMemBytes = raw.memory?.totalBytes ?? raw.ram?.totalBytes ?? 0;
     const usedMemBytes =
       raw.memory?.usedBytes ??
@@ -136,6 +144,7 @@ export class RuntimeProxyClient {
     const primaryGpu = raw.gpus?.[0];
 
     return {
+      cpuUtilizationPct,
       ramUsedMb: Math.round(usedMemBytes / mb),
       ramTotalMb: Math.round(totalMemBytes / mb),
       diskUsedGb: Number(((primaryDisk?.usedBytes ?? 0) / gb).toFixed(2)),

@@ -1,6 +1,55 @@
 export function buildCollectDeepTelemetryScript(): string {
   return `
-import json, os, subprocess
+import json, os, subprocess, time
+
+def _read_cpu_stat():
+    with open("/proc/stat", "r") as fp:
+        for line in fp:
+            if line.startswith("cpu "):
+                vals = [float(x) for x in line.split()[1:]]
+                total = sum(vals)
+                idle = vals[3] + (vals[4] if len(vals) > 4 else 0.0)
+                return total, idle, time.time()
+    return 0.0, 0.0, time.time()
+
+cpu_pct = 0.0
+try:
+    _stat_cache = "/tmp/.colabdeck_cpu_stat"
+    total, idle, now = _read_cpu_stat()
+    prev = None
+    if os.path.exists(_stat_cache):
+        try:
+            with open(_stat_cache, "r") as fp:
+                prev = json.load(fp)
+        except Exception:
+            prev = None
+    if (
+        prev
+        and isinstance(prev.get("total"), (int, float))
+        and isinstance(prev.get("idle"), (int, float))
+        and isinstance(prev.get("ts"), (int, float))
+        and 0.05 < (now - prev["ts"]) < 30.0
+        and total > prev["total"]
+    ):
+        dt = total - prev["total"]
+        di = idle - prev["idle"]
+        cpu_pct = round(max(0.0, min(100.0, (1.0 - di / dt) * 100.0)), 1)
+        cur_total, cur_idle, cur_ts = total, idle, now
+    else:
+        time.sleep(0.12)
+        total2, idle2, now2 = _read_cpu_stat()
+        dt = total2 - total
+        di = idle2 - idle
+        if dt > 0:
+            cpu_pct = round(max(0.0, min(100.0, (1.0 - di / dt) * 100.0)), 1)
+        cur_total, cur_idle, cur_ts = total2, idle2, now2
+    try:
+        with open(_stat_cache, "w") as fp:
+            json.dump({"total": cur_total, "idle": cur_idle, "ts": cur_ts}, fp)
+    except Exception:
+        pass
+except Exception:
+    cpu_pct = 0.0
 
 def _run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=8)
@@ -109,7 +158,7 @@ if not has_active:
     except Exception:
         pass
 
-print(json.dumps({"gpus": gpus, "processes": processes, "helperPid": os.getpid(), "hasActiveWorkload": bool(has_active)}))
+print(json.dumps({"cpuUtilPct": cpu_pct, "gpus": gpus, "processes": processes, "helperPid": os.getpid(), "hasActiveWorkload": bool(has_active)}))
 `;
 }
 

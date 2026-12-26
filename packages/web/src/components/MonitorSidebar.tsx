@@ -1,15 +1,5 @@
 import type { TelemetrySnapshot } from '@colab-deck/shared';
-import {
-  Activity,
-  Cpu,
-  HardDrive,
-  Lock,
-  RefreshCw,
-  ShieldCheck,
-  Skull,
-  Thermometer,
-  Zap,
-} from 'lucide-react';
+import { Cpu, HardDrive, Lock, ShieldCheck, Skull, Thermometer, Zap } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import {
@@ -88,20 +78,6 @@ export const MonitorSidebar: React.FC = () => {
     setLatest(liveTicks[liveTicks.length - 1]);
   }, [runtimeId, liveTicks]);
 
-  const handleSample = async () => {
-    if (!runtimeId) return;
-    setBusy(true);
-    try {
-      const res = await api.getTelemetry(runtimeId, true);
-      setLatest(res.latest);
-      setHistory(res.history);
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : '采样失败');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleKill = async (pid: number, signal: 'SIGTERM' | 'SIGKILL') => {
     if (!runtimeId) return;
     setBusy(true);
@@ -117,6 +93,7 @@ export const MonitorSidebar: React.FC = () => {
   };
 
   const primaryGpu = latest?.gpus[0];
+  const cpuPct = latest ? Math.max(0, Math.min(100, Math.round(latest.cpuUtilPct ?? 0))) : 0;
   const ramPct =
     latest && latest.ramTotalMb > 0
       ? Math.min(100, Math.round((latest.ramUsedMb / latest.ramTotalMb) * 100))
@@ -136,6 +113,7 @@ export const MonitorSidebar: React.FC = () => {
         const gpu = snap.gpus[0];
         return {
           time: new Date(snap.timestamp).toLocaleTimeString('zh-CN', { hour12: false }),
+          cpuUtil: Math.max(0, Math.min(100, Math.round(snap.cpuUtilPct ?? 0))),
           gpuUtil: gpu?.utilizationGpuPct ?? 0,
           vramPct:
             gpu && gpu.memoryTotalMb > 0
@@ -148,24 +126,6 @@ export const MonitorSidebar: React.FC = () => {
 
   return (
     <aside className="glass-island flex h-full w-full flex-col overflow-hidden rounded-[24px]">
-      <div className="glass-header flex h-[46px] shrink-0 items-center justify-between px-4">
-        <div className="flex items-center gap-2 text-[15px] font-semibold text-[var(--text-primary)]">
-          <Activity className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
-          <span>硬件遥测</span>
-        </div>
-        {selectedRuntime && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleSample()}
-            title="立即刷新遥测"
-            className="rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-[17px] w-[17px] ${busy ? 'animate-spin' : ''}`} />
-          </button>
-        )}
-      </div>
-
       {!selectedRuntime ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[14.5px] text-[var(--text-muted)]">
           <Cpu className="h-9 w-9 opacity-35" />
@@ -173,57 +133,37 @@ export const MonitorSidebar: React.FC = () => {
         </div>
       ) : (
         <div className="flex-1 space-y-3 overflow-y-auto p-3">
-          {/* Runtime Identity */}
+          {/* Merged Runtime Identity & GPU Telemetry Card */}
           <div
             onPointerMove={handleLiquidPointerMove}
-            className="glass-card liquid-sheen rounded-2xl p-3.5"
+            className="glass-card liquid-sheen space-y-3 rounded-2xl p-3.5"
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[19px] font-bold tracking-tight text-[var(--text-primary)]">
                 {selectedRuntime.accelerator}
               </span>
-              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface-2)] px-2.5 py-0.5 font-mono text-[12px] font-semibold text-[var(--text-secondary)]">
-                {selectedRuntime.shape === 'SHAPE_HIGHMEM' ? 'HIGH-RAM' : 'STD'}
-              </span>
-            </div>
-            <div className="mt-1 truncate font-mono text-[12.5px] text-[var(--text-muted)]">
-              {selectedRuntime.endpoint}
-            </div>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] font-medium ${
-                  latest?.keepAliveActive
-                    ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
-                    : 'bg-[var(--glass-surface-2)] text-[var(--text-muted)]'
-                }`}
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                {latest?.keepAliveActive ? '智能保活中' : '空闲待机'}
-              </span>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] font-medium ${
-                  selectedRuntime.driveMounted
-                    ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
-                    : 'bg-[var(--glass-surface-2)] text-[var(--text-muted)]'
-                }`}
-              >
-                <HardDrive className="h-3.5 w-3.5" />
-                {selectedRuntime.driveMounted
-                  ? selectedRuntime.driveMountMethod
-                    ? `云盘 (${selectedRuntime.driveMountMethod})`
-                    : '工作区已挂载'
-                  : '云盘未挂载'}
-              </span>
-            </div>
-          </div>
-
-          {/* GPU Metrics */}
-          <div className="glass-card space-y-3 rounded-2xl p-3.5">
-            <div className="flex items-center gap-2 text-[14.5px] font-semibold text-[var(--text-primary)]">
-              <Cpu className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
-              <span className="truncate">
-                {primaryGpu ? primaryGpu.name : 'CPU 模式（无独立 GPU）'}
-              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] font-medium ${
+                    latest?.keepAliveActive
+                      ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
+                      : 'bg-[var(--glass-surface-2)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {latest?.keepAliveActive ? '智能保活中' : '空闲待机'}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] font-medium ${
+                    selectedRuntime.driveMounted
+                      ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'bg-[var(--glass-surface-2)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  <HardDrive className="h-3.5 w-3.5" />
+                  {selectedRuntime.driveMounted ? '云盘' : '云盘未挂载'}
+                </span>
+              </div>
             </div>
 
             {primaryGpu && (
@@ -261,11 +201,22 @@ export const MonitorSidebar: React.FC = () => {
               </>
             )}
 
-            <GlassTelemetryChart data={chartData} height={116} />
+            <GlassTelemetryChart
+              data={chartData}
+              showGpu={Boolean(primaryGpu)}
+              height={116}
+            />
           </div>
 
-          {/* System RAM & Disk */}
+          {/* System CPU, RAM & Disk */}
           <div className="glass-card space-y-3 rounded-2xl p-3.5">
+            <LiquidMeter
+              label="CPU"
+              valueText={latest ? `${cpuPct}%` : '--'}
+              pct={cpuPct}
+              gradientClass="bg-gradient-to-r from-purple-400 to-violet-500"
+              accentColorClass="text-[var(--accent-violet)]"
+            />
             <LiquidMeter
               label="内存 (RAM)"
               valueText={

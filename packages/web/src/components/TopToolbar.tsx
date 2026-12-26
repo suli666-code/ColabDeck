@@ -4,21 +4,17 @@ import {
   type RuntimeInstance,
 } from '@colab-deck/shared';
 import {
-  Bot,
   ChevronDown,
   HardDrive,
   Loader2,
   Moon,
   PanelBottom,
   PanelLeft,
-  Plug,
   Plus,
   Receipt,
   RefreshCw,
   RotateCcw,
-  Search,
   ShieldCheck,
-  SlidersHorizontal,
   Sun,
   UserPlus,
   X,
@@ -32,14 +28,10 @@ import {
   refreshAll,
   refreshCcu,
   relaunchPreemptedRuntime,
-  setCapyStatus,
-  setCodexStatus,
   setSelectedRuntimeId,
   toggleTheme,
   useAccounts,
   useActiveAccount,
-  useCapyStatus,
-  useCodexStatus,
   usePreemptedNotice,
   useRelaunchingPreempted,
   useRuntimeKeepAlive,
@@ -134,8 +126,6 @@ export const TopToolbar: React.FC<{
   onToggleFiles: () => void;
   onOpenAccounts: () => void;
   onOpenLedger: () => void;
-  onOpenLaunch: () => void;
-  onOpenCommandPalette: () => void;
 }> = ({
   showSidebar,
   onToggleSidebar,
@@ -143,8 +133,6 @@ export const TopToolbar: React.FC<{
   onToggleFiles,
   onOpenAccounts,
   onOpenLedger,
-  onOpenLaunch,
-  onOpenCommandPalette,
 }) => {
   const accounts = useAccounts();
   const activeAccount = useActiveAccount();
@@ -153,15 +141,11 @@ export const TopToolbar: React.FC<{
   const preemptedNotice = usePreemptedNotice();
   const relaunchingPreempted = useRelaunchingPreempted();
   const wsConnected = useWsConnected();
-  const codexStatus = useCodexStatus();
-  const capyStatus = useCapyStatus();
   const theme = useTheme();
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [launchMenuOpen, setLaunchMenuOpen] = useState(false);
-  const [mcpMenuOpen, setMcpMenuOpen] = useState(false);
   const launchBtnRef = useRef<HTMLButtonElement | null>(null);
-  const mcpBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const isElectron = useMemo(
     () => typeof navigator !== 'undefined' && navigator.userAgent.includes('Electron/'),
@@ -234,44 +218,6 @@ export const TopToolbar: React.FC<{
     }
   };
 
-  const handleSyncCodex = async () => {
-    setBusyKey('codex');
-    try {
-      const res = await api.syncCodex();
-      setCodexStatus(res.status);
-      pushToast('success', `Codex MCP 已绑定 (${res.status.configPath})`);
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : '同步 Codex 配置失败');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleSyncCapy = async () => {
-    setBusyKey('capy');
-    try {
-      const res = await api.syncCapy();
-      setCapyStatus(res.status);
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(JSON.stringify(res.status.mcpConfig, null, 2));
-        copied = true;
-      } catch {
-        // Clipboard permission optional
-      }
-      pushToast(
-        'success',
-        copied
-          ? 'Capy MCP 配置已复制到剪贴板，可在 Capy 设置中粘贴导入'
-          : 'Capy MCP 配置已生成',
-      );
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : '生成 Capy 配置失败');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   const handleRefreshAll = async () => {
     setBusyKey('refresh');
     try {
@@ -281,11 +227,6 @@ export const TopToolbar: React.FC<{
       setBusyKey(null);
     }
   };
-
-  const codexReady = Boolean(codexStatus?.configured && codexStatus.pathValid);
-  const capyReady = Boolean(capyStatus?.configured && capyStatus.pathValid);
-  const capyConnected = Boolean(capyStatus?.lastMcpTool);
-  const anyMcpReady = codexReady || capyConnected || capyReady;
 
   return (
     <header
@@ -422,9 +363,6 @@ export const TopToolbar: React.FC<{
               anchorRef={launchBtnRef}
               className="w-72"
             >
-              <div className="px-2 pb-2 pt-1 text-[12.5px] font-medium text-[var(--text-muted)]">
-                一键连接加速器
-              </div>
               <div className="grid grid-cols-2 gap-2">
                 {QUICK_SPECS.map((item) => (
                   <button
@@ -448,22 +386,6 @@ export const TopToolbar: React.FC<{
                   </button>
                 ))}
               </div>
-              <div className="mt-2.5 border-t border-[var(--divider)] pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLaunchMenuOpen(false);
-                    onOpenLaunch();
-                  }}
-                  className="flex w-full items-center justify-between rounded-2xl px-3 py-2 text-[13.5px] text-[var(--text-secondary)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span className="inline-flex items-center gap-2 font-medium">
-                    <SlidersHorizontal className="h-4 w-4" />
-                    高级开卡选项
-                  </span>
-                  <span className="text-[12px] text-[var(--text-muted)]">降级 / 高内存</span>
-                </button>
-              </div>
             </GlassPopover>
           </div>
         )}
@@ -471,101 +393,6 @@ export const TopToolbar: React.FC<{
 
       {/* Right: Utility Liquid Capsule Cluster */}
       <div className="app-no-drag flex shrink-0 items-center gap-1.5">
-        <button
-          type="button"
-          onClick={onOpenCommandPalette}
-          onPointerMove={handleLiquidPointerMove}
-          title="打开命令面板 (Ctrl+K)"
-          className="glass-btn liquid-sheen hidden h-[38px] items-center gap-2 rounded-full px-3.5 text-[13.5px] text-[var(--text-muted)] lg:inline-flex"
-        >
-          <Search className="h-4 w-4" />
-          <span className="font-mono text-[12.5px]">Ctrl K</span>
-        </button>
-
-        {/* Aggregated MCP Status */}
-        <div className="relative">
-          <button
-            ref={mcpBtnRef}
-            type="button"
-            onClick={() => setMcpMenuOpen((v) => !v)}
-            onPointerMove={handleLiquidPointerMove}
-            title="AI Agent / MCP 集成"
-            className="glass-btn liquid-sheen inline-flex h-[38px] items-center gap-2 rounded-full px-3.5 text-[13.5px] font-semibold"
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                anyMcpReady ? 'bg-[var(--accent-emerald)]' : 'bg-[var(--accent-amber)]'
-              }`}
-            />
-            <span className="text-[var(--text-secondary)]">MCP</span>
-          </button>
-
-          <GlassPopover
-            open={mcpMenuOpen}
-            onClose={() => setMcpMenuOpen(false)}
-            anchorRef={mcpBtnRef}
-            align="right"
-            className="w-72 space-y-2"
-          >
-            <div className="px-2 pt-1 text-[12.5px] font-medium text-[var(--text-muted)]">
-              本地 AI 助手桥接
-            </div>
-            <button
-              type="button"
-              disabled={busyKey === 'codex'}
-              onPointerMove={handleLiquidPointerMove}
-              onClick={() => void handleSyncCodex()}
-              className="glass-card-interactive liquid-sheen flex w-full items-center justify-between rounded-2xl px-3.5 py-2.5 text-left text-[14px]"
-            >
-              <span className="inline-flex items-center gap-2.5">
-                {busyKey === 'codex' ? (
-                  <Loader2 className="h-[18px] w-[18px] animate-spin" />
-                ) : (
-                  <Bot className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
-                )}
-                <span className="font-semibold text-[var(--text-primary)]">Codex</span>
-              </span>
-              <span
-                className={`rounded-full px-2.5 py-0.5 text-[12px] font-semibold ${
-                  codexReady
-                    ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
-                    : 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
-                }`}
-              >
-                {codexReady ? '已同步' : '绑定'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              disabled={busyKey === 'capy'}
-              onPointerMove={handleLiquidPointerMove}
-              onClick={() => void handleSyncCapy()}
-              className="glass-card-interactive liquid-sheen flex w-full items-center justify-between rounded-2xl px-3.5 py-2.5 text-left text-[14px]"
-            >
-              <span className="inline-flex items-center gap-2.5">
-                {busyKey === 'capy' ? (
-                  <Loader2 className="h-[18px] w-[18px] animate-spin" />
-                ) : (
-                  <Plug className="h-[18px] w-[18px] text-[var(--accent-emerald)]" />
-                )}
-                <span className="font-semibold text-[var(--text-primary)]">Capy</span>
-              </span>
-              <span
-                className={`rounded-full px-2.5 py-0.5 text-[12px] font-semibold ${
-                  capyConnected
-                    ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
-                    : capyReady
-                      ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
-                      : 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
-                }`}
-              >
-                {capyConnected ? '已接入' : capyReady ? '复制' : '导入'}
-              </span>
-            </button>
-          </GlassPopover>
-        </div>
-
         <button
           type="button"
           onClick={onOpenLedger}

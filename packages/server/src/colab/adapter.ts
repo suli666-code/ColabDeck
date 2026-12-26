@@ -371,6 +371,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
         ]
       : [];
     let processes: TelemetrySnapshot['processes'] = [];
+    let cpuUtilPct = baseline.cpuUtilizationPct;
     let resolvedMode: TelemetrySnapshot['source'] = 'baseline';
     let hasActiveWorkload = Boolean(
       baseline.gpuUtilizationPct !== undefined && baseline.gpuUtilizationPct > 5,
@@ -384,6 +385,9 @@ export class LiveColabAdapter implements ColabBackendAdapter {
           if (deep.gpus.length > 0) {
             gpus = deep.gpus;
           }
+          if (typeof deep.cpuUtilPct === 'number' && Number.isFinite(deep.cpuUtilPct)) {
+            cpuUtilPct = Math.max(0, Math.min(100, Math.round(deep.cpuUtilPct)));
+          }
           processes = deep.processes;
           hasActiveWorkload = deep.hasActiveWorkload;
           resolvedMode = 'deep';
@@ -396,6 +400,7 @@ export class LiveColabAdapter implements ColabBackendAdapter {
     return {
       runtimeId,
       timestamp: new Date().toISOString(),
+      cpuUtilPct: cpuUtilPct ?? 0,
       ramUsedMb: baseline.ramUsedMb,
       ramTotalMb: baseline.ramTotalMb,
       diskUsedGb: baseline.diskUsedGb,

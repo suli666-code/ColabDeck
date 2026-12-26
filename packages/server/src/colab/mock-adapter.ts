@@ -581,10 +581,14 @@ export class MockColabAdapter implements ColabBackendAdapter {
     const isHighMem = state.record.shape === 'SHAPE_HIGHMEM';
     const ramTotalMb = isHighMem ? 52480 : 16384;
     const ramUsedMb = hasActiveUserProc ? Math.round(ramTotalMb * 0.44) : Math.round(ramTotalMb * 0.12);
+    const cpuUtilPct = hasActiveUserProc
+      ? Math.max(5, Math.min(100, Math.round(46 + wave * 14)))
+      : Math.max(1, Math.round(4 + Math.abs(wave) * 3));
 
     return {
       runtimeId,
       timestamp: new Date().toISOString(),
+      cpuUtilPct,
       ramUsedMb,
       ramTotalMb,
       diskUsedGb: 28.4,

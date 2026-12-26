@@ -1,6 +1,5 @@
 import {
   CheckCircle2,
-  FileCode2,
   HardDrive,
   KeyRound,
   RefreshCw,
@@ -28,9 +27,9 @@ import { GlassSegmented } from '../ui/GlassSegmented';
 import { GlassSelect } from '../ui/GlassSelect';
 import { GlassSwitch } from '../ui/GlassSwitch';
 import { handleLiquidPointerMove } from '../ui/liquidSheen';
-import { balanceStatus, formatBalance } from './ccu';
+import { formatBalance } from './ccu';
 
-type AccountsTab = 'accounts' | 'drive' | 'oauth';
+type AccountsTab = 'accounts' | 'drive';
 
 export const AccountsModal: React.FC<{
   open: boolean;
@@ -46,19 +45,14 @@ export const AccountsModal: React.FC<{
   const [tab, setTab] = useState<AccountsTab>('accounts');
   const [busy, setBusy] = useState(false);
 
-  const [driveMode, setDriveMode] = useState<'rclone' | 'oauth'>('oauth');
   const [targetAccountId, setTargetAccountId] = useState<string>('__global__');
   const [credLabel, setCredLabel] = useState('');
   const [setAsDefault, setSetAsDefault] = useState(true);
-  const [rcloneConfigText, setRcloneConfigText] = useState('');
-  const [rcloneRemoteName, setRcloneRemoteName] = useState('');
-  const [driveClientId, setDriveClientId] = useState('');
-  const [driveClientSecret, setDriveClientSecret] = useState('');
   const [driveBusy, setDriveBusy] = useState(false);
 
-  const [colabClientId, setColabClientId] = useState('');
-  const [colabClientSecret, setColabClientSecret] = useState('');
-  const [colabOAuthBusy, setColabOAuthBusy] = useState(false);
+  const [oauthClientId, setOauthClientId] = useState('');
+  const [oauthClientSecret, setOauthClientSecret] = useState('');
+  const [oauthBusy, setOauthBusy] = useState(false);
 
   const pollTimersRef = useRef<Set<number>>(new Set());
 
@@ -77,6 +71,11 @@ export const AccountsModal: React.FC<{
   }, [open, initialDriveTargetAccountId, onConsumeDriveTarget]);
 
   const defaultCred = driveCredentials.find((c) => c.isDefault) ?? null;
+  const oauthConfigured = Boolean(
+    settings?.colabOAuthConfigured || settings?.driveOAuthConfigured,
+  );
+  const oauthClientMask =
+    settings?.colabOAuthClientIdMask || settings?.driveOAuthClientIdMask || '';
 
   const targetScopeOptions = useMemo(
     () => [
@@ -131,34 +130,6 @@ export const AccountsModal: React.FC<{
     }
   };
 
-  const handleImportRclone = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!rcloneConfigText.trim()) {
-      pushToast('warning', '请先粘贴 rclone.conf 或 rclone authorize 输出的 Token');
-      return;
-    }
-    setDriveBusy(true);
-    try {
-      const scopedAccountId = targetAccountId === '__global__' ? null : targetAccountId;
-      await api.importDriveRclone({
-        accountId: scopedAccountId,
-        label: credLabel.trim() || undefined,
-        remoteName: rcloneRemoteName.trim() || undefined,
-        configText: rcloneConfigText,
-        isDefault: scopedAccountId === null ? true : setAsDefault,
-      });
-      setRcloneConfigText('');
-      setRcloneRemoteName('');
-      setCredLabel('');
-      await refreshAll();
-      pushToast('success', '已保存 Google Drive 自动挂载凭据，新建实例将自动挂载云盘');
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : '导入 rclone 凭据失败');
-    } finally {
-      setDriveBusy(false);
-    }
-  };
-
   const handleStartDriveOAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setDriveBusy(true);
@@ -168,8 +139,6 @@ export const AccountsModal: React.FC<{
         accountId: scopedAccountId,
         label: credLabel.trim() || undefined,
         isDefault: scopedAccountId === null ? true : setAsDefault,
-        clientId: driveClientId.trim() || undefined,
-        clientSecret: driveClientSecret.trim() || undefined,
       });
       window.open(authUrl, '_blank', 'noopener,noreferrer');
       pushToast('info', '已在浏览器打开 Google Drive 授权页，请点击“允许”完成一次性授权');
@@ -182,8 +151,6 @@ export const AccountsModal: React.FC<{
             pollTimersRef.current.delete(poll);
             setDriveBusy(false);
             setCredLabel('');
-            setDriveClientId('');
-            setDriveClientSecret('');
             await refreshAll();
             pushToast(
               'success',
@@ -208,29 +175,31 @@ export const AccountsModal: React.FC<{
     }
   };
 
-  const handleSaveColabOAuth = async (e: React.FormEvent) => {
+  const handleSaveOAuth = async (e: React.FormEvent) => {
     e.preventDefault();
-    const idTrimmed = colabClientId.trim();
-    const secTrimmed = colabClientSecret.trim();
+    const idTrimmed = oauthClientId.trim();
+    const secTrimmed = oauthClientSecret.trim();
     if (!idTrimmed || !secTrimmed) {
-      pushToast('warning', '请填写完整的 Colab OAuth Client ID 与 Client Secret');
+      pushToast('warning', '请填写完整的 OAuth Client ID 与 Client Secret');
       return;
     }
-    setColabOAuthBusy(true);
+    setOauthBusy(true);
     try {
       await api.updateSettings({
         colabOAuthClientId: idTrimmed,
         colabOAuthClientSecret: secTrimmed,
+        driveOAuthClientId: idTrimmed,
+        driveOAuthClientSecret: secTrimmed,
       });
-      setColabClientId('');
-      setColabClientSecret('');
+      setOauthClientId('');
+      setOauthClientSecret('');
       await api.refreshAllCcu().catch(() => undefined);
       await refreshAll();
-      pushToast('success', 'Colab OAuth 客户端配置已加密保存，正在刷新账号令牌');
+      pushToast('success', 'OAuth 客户端配置已加密保存，正在刷新账号令牌');
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : '保存 Colab OAuth 客户端配置失败');
+      pushToast('error', err instanceof Error ? err.message : '保存 OAuth 客户端配置失败');
     } finally {
-      setColabOAuthBusy(false);
+      setOauthBusy(false);
     }
   };
 
@@ -258,14 +227,9 @@ export const AccountsModal: React.FC<{
     <GlassModal open={open} onClose={onClose} maxWidthClass="max-w-3xl">
       {/* Header */}
       <div className="glass-header flex flex-wrap items-center justify-between gap-3 px-6 py-4">
-        <div>
-          <h2 className="text-[18px] font-bold tracking-tight text-[var(--text-primary)]">
-            账号与云盘中心
-          </h2>
-          <p className="mt-0.5 text-[13px] text-[var(--text-muted)]">
-            所有令牌与密钥均通过 AES-256-GCM 加密保存在本地数据库
-          </p>
-        </div>
+        <h2 className="text-[18px] font-bold tracking-tight text-[var(--text-primary)]">
+          账号与云盘中心
+        </h2>
 
         <div className="flex items-center gap-2">
           <button
@@ -319,19 +283,18 @@ export const AccountsModal: React.FC<{
               label: '云盘自动挂载',
               icon: <HardDrive className="h-4 w-4" />,
               badge:
-                driveCredentials.length > 0 ? (
-                  <span className="rounded-full bg-[var(--accent-emerald-soft)] px-2 py-0.2 font-mono text-[11.5px] text-[var(--accent-emerald)]">
-                    {driveCredentials.length}
+                driveCredentials.length > 0 || !oauthConfigured ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    {driveCredentials.length > 0 && (
+                      <span className="rounded-full bg-[var(--accent-emerald-soft)] px-2 py-0.2 font-mono text-[11.5px] text-[var(--accent-emerald)]">
+                        {driveCredentials.length}
+                      </span>
+                    )}
+                    {!oauthConfigured && (
+                      <span className="h-2 w-2 rounded-full bg-[var(--accent-amber)]" />
+                    )}
                   </span>
                 ) : undefined,
-            },
-            {
-              value: 'oauth',
-              label: 'OAuth 客户端密钥',
-              icon: <KeyRound className="h-4 w-4" />,
-              badge: !settings?.colabOAuthConfigured ? (
-                <span className="h-2 w-2 rounded-full bg-[var(--accent-amber)]" />
-              ) : undefined,
             },
           ]}
         />
@@ -447,48 +410,17 @@ export const AccountsModal: React.FC<{
                     </div>
                   </div>
 
-                  <div className="mt-4 grid grid-cols-2 gap-3 border-t border-[var(--divider)] pt-3.5 text-[13px] sm:grid-cols-4">
-                    <div>
-                      <div className="text-[12px] text-[var(--text-muted)]">账号余额</div>
-                      <div
-                        className={`mt-1 font-mono text-[17px] font-bold ${
-                          acct.ccuRefreshError
-                            ? 'text-[var(--accent-amber)]'
-                            : 'text-[var(--accent-emerald)]'
-                        }`}
-                      >
-                        {formatBalance(acct)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[12px] text-[var(--text-muted)]">消耗速率</div>
-                      <div className="mt-1 font-mono text-[14.5px] font-semibold text-[var(--text-primary)]">
-                        {ccu && !acct.ccuRefreshError ? `${ccu.consumptionRateHourly} CU/hr` : '--'}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[12px] text-[var(--text-muted)]">预计续航</div>
-                      <div className="mt-1 font-mono text-[14.5px] font-semibold text-[var(--text-primary)]">
-                        {!ccu || acct.ccuRefreshError
-                          ? '--'
-                          : ccu.consumptionRateHourly > 0
-                            ? `${ccu.estimatedHoursRemaining ?? 0}h`
-                            : '待机'}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[12px] text-[var(--text-muted)]">可用卡型</div>
-                      <div className="mt-1 truncate font-mono text-[13px] font-medium text-[var(--text-secondary)]">
-                        {(ccu?.eligibleAccelerators ?? ['T4', 'CPU']).join(', ')}
-                      </div>
-                    </div>
-                    <div
-                      className={`col-span-2 text-[12px] sm:col-span-4 ${
-                        acct.ccuRefreshError ? 'text-[var(--accent-amber)]' : 'text-[var(--text-muted)]'
+                  <div className="mt-4 flex items-baseline justify-between border-t border-[var(--divider)] pt-3.5 text-[13px]">
+                    <span className="text-[12.5px] text-[var(--text-muted)]">账号余额</span>
+                    <span
+                      className={`font-mono text-[17px] font-bold ${
+                        acct.ccuRefreshError
+                          ? 'text-[var(--accent-amber)]'
+                          : 'text-[var(--accent-emerald)]'
                       }`}
                     >
-                      {balanceStatus(acct)}
-                    </div>
+                      {formatBalance(acct)}
+                    </span>
                   </div>
                 </div>
               );
@@ -504,12 +436,6 @@ export const AccountsModal: React.FC<{
 
         {tab === 'drive' && (
           <div className="space-y-4">
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--input-bg)] px-4 py-3 text-[13px] text-[var(--text-secondary)]">
-              Drive OAuth 使用 <code className="font-mono text-[var(--accent-primary)]">google-drive-ocamlfuse</code> 自动挂载{' '}
-              <code className="font-mono">/content/drive/MyDrive</code>，持久工作区位于{' '}
-              <code className="font-mono">/content/workspace</code>。
-            </div>
-
             {driveCredentials.length > 0 && (
               <div className="space-y-2.5">
                 <div className="text-[12.5px] font-semibold text-[var(--text-muted)]">
@@ -589,7 +515,15 @@ export const AccountsModal: React.FC<{
               </div>
             )}
 
-            <div className="glass-card space-y-4 rounded-[22px] p-5">
+            <form
+              onSubmit={(e) => void handleStartDriveOAuth(e)}
+              className="glass-card space-y-4 rounded-[22px] p-5"
+            >
+              <div className="flex items-center gap-2 text-[14.5px] font-semibold text-[var(--text-primary)]">
+                <HardDrive className="h-4 w-4 text-[var(--accent-primary)]" />
+                <span>Drive OAuth 授权</span>
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
@@ -625,133 +559,48 @@ export const AccountsModal: React.FC<{
                 />
               )}
 
-              <GlassSegmented<'oauth' | 'rclone'>
-                layoutId="drive-cred-mode-tab"
-                size="xs"
-                value={driveMode}
-                onChange={setDriveMode}
-                options={[
-                  { value: 'oauth', label: 'Drive OAuth 授权（推荐）', icon: <KeyRound className="h-3.5 w-3.5" /> },
-                  { value: 'rclone', label: '导入 rclone.conf / Token', icon: <FileCode2 className="h-3.5 w-3.5" /> },
-                ]}
-              />
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={driveBusy}
+                  className="glass-btn-primary h-[42px] rounded-full px-5 text-[14px] font-semibold disabled:opacity-60"
+                >
+                  {driveBusy ? '等待浏览器授权...' : '浏览器一键授权 Drive'}
+                </button>
+              </div>
+            </form>
 
-              {driveMode === 'rclone' ? (
-                <form onSubmit={(e) => void handleImportRclone(e)} className="space-y-3">
-                  <p className="text-[12.5px] text-[var(--text-muted)]">
-                    本机执行 <code className="rounded bg-[var(--input-bg)] px-1.5 py-0.5 font-mono text-[var(--accent-emerald)]">rclone authorize &quot;drive&quot;</code> 后粘贴输出 JSON 或完整配置段。
-                  </p>
-                  <textarea
-                    rows={4}
-                    value={rcloneConfigText}
-                    onChange={(e) => setRcloneConfigText(e.target.value)}
-                    placeholder="粘贴 rclone authorize 输出的 JSON，或完整 [gdrive] 配置段落..."
-                    className="glass-input w-full rounded-2xl p-3.5 font-mono text-[13px]"
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <input
-                      type="text"
-                      value={rcloneRemoteName}
-                      onChange={(e) => setRcloneRemoteName(e.target.value)}
-                      placeholder="可选：指定 remote 名称"
-                      className="glass-input h-[42px] w-60 rounded-2xl px-3.5 text-[13.5px]"
-                    />
-                    <button
-                      type="submit"
-                      disabled={driveBusy}
-                      className="glass-btn-emerald h-[42px] rounded-full px-5 text-[14px] font-semibold disabled:opacity-60"
-                    >
-                      {driveBusy ? '保存中...' : '保存并启用自动挂载'}
-                    </button>
-                  </div>
-                </form>
-              ) : (
-                <form onSubmit={(e) => void handleStartDriveOAuth(e)} className="space-y-3">
-                  <p className="text-[12.5px] text-[var(--text-muted)]">
-                    使用自建 Google Cloud Desktop OAuth 客户端（需启用 Google Drive API）。
-                    {settings?.driveOAuthConfigured && (
-                      <span className="ml-1 font-medium text-[var(--accent-emerald)]">
-                        已配置 ({settings.driveOAuthClientIdMask})，留空沿用。
-                      </span>
-                    )}
-                  </p>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      value={driveClientId}
-                      onChange={(e) => setDriveClientId(e.target.value)}
-                      placeholder={
-                        settings?.driveOAuthConfigured
-                          ? `已保存 (${settings.driveOAuthClientIdMask})，留空沿用`
-                          : 'Drive OAuth Client ID'
-                      }
-                      className="glass-input h-[42px] rounded-2xl px-3.5 font-mono text-[13px]"
-                    />
-                    <input
-                      type="password"
-                      value={driveClientSecret}
-                      onChange={(e) => setDriveClientSecret(e.target.value)}
-                      placeholder={
-                        settings?.driveOAuthConfigured
-                          ? '已加密保存，留空沿用'
-                          : 'Drive OAuth Client Secret'
-                      }
-                      className="glass-input h-[42px] rounded-2xl px-3.5 font-mono text-[13px]"
-                    />
-                  </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={driveBusy}
-                      className="glass-btn-primary h-[42px] rounded-full px-5 text-[14px] font-semibold disabled:opacity-60"
-                    >
-                      {driveBusy ? '等待浏览器授权...' : '浏览器一键授权 Drive'}
-                    </button>
-                  </div>
-                </form>
-              )}
-            </div>
-          </div>
-        )}
-
-        {tab === 'oauth' && (
-          <div className="space-y-4">
             <div
               className={`glass-card rounded-[22px] p-5 ${
-                !settings?.colabOAuthConfigured ? 'border-[var(--accent-amber)]/40' : ''
+                !oauthConfigured ? 'border-[var(--accent-amber)]/40' : ''
               }`}
             >
-              <div className="flex items-start gap-3">
-                {settings?.colabOAuthConfigured ? (
-                  <KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-[var(--accent-emerald)]" />
+              <div className="flex items-center gap-2.5">
+                {oauthConfigured ? (
+                  <KeyRound className="h-5 w-5 shrink-0 text-[var(--accent-emerald)]" />
                 ) : (
-                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-[var(--accent-amber)]" />
+                  <ShieldAlert className="h-5 w-5 shrink-0 text-[var(--accent-amber)]" />
                 )}
-                <div className="min-w-0 flex-1">
-                  <div className="text-[15px] font-semibold text-[var(--text-primary)]">
-                    {settings?.colabOAuthConfigured
-                      ? `Colab OAuth 客户端已配置 (${settings.colabOAuthClientIdMask})`
-                      : '尚未配置 Colab OAuth Client ID / Secret'}
-                  </div>
-                  <div className="mt-1 text-[13px] text-[var(--text-muted)]">
-                    凭据加密存储在本地 SQLite 数据库（也可写入 %LOCALAPPDATA%\colab-deck\.env）
-                  </div>
+                <div className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  {oauthConfigured
+                    ? `OAuth 客户端已配置 (${oauthClientMask})`
+                    : '尚未配置 OAuth Client ID / Secret'}
                 </div>
               </div>
 
-              <form onSubmit={(e) => void handleSaveColabOAuth(e)} className="mt-5 space-y-3">
+              <form onSubmit={(e) => void handleSaveOAuth(e)} className="mt-4 space-y-3">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <input
                     type="text"
-                    value={colabClientId}
-                    onChange={(e) => setColabClientId(e.target.value)}
+                    value={oauthClientId}
+                    onChange={(e) => setOauthClientId(e.target.value)}
                     placeholder="Google OAuth Client ID (*.apps.googleusercontent.com)"
                     className="glass-input h-[42px] rounded-2xl px-3.5 font-mono text-[13px]"
                   />
                   <input
                     type="password"
-                    value={colabClientSecret}
-                    onChange={(e) => setColabClientSecret(e.target.value)}
+                    value={oauthClientSecret}
+                    onChange={(e) => setOauthClientSecret(e.target.value)}
                     placeholder="Google OAuth Client Secret"
                     className="glass-input h-[42px] rounded-2xl px-3.5 font-mono text-[13px]"
                   />
@@ -759,31 +608,13 @@ export const AccountsModal: React.FC<{
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    disabled={colabOAuthBusy}
+                    disabled={oauthBusy}
                     className="glass-btn-primary h-[42px] rounded-full px-5 text-[14px] font-semibold disabled:opacity-60"
                   >
-                    {colabOAuthBusy ? '保存中...' : '保存并刷新令牌'}
+                    {oauthBusy ? '保存中...' : '保存并刷新令牌'}
                   </button>
                 </div>
               </form>
-            </div>
-
-            <div className="glass-card rounded-[22px] p-5 text-[14px]">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-[var(--text-primary)]">Drive OAuth 状态</span>
-                <span
-                  className={`rounded-full px-3 py-1 font-mono text-[12.5px] font-medium ${
-                    settings?.driveOAuthConfigured
-                      ? 'bg-[var(--accent-emerald-soft)] text-[var(--accent-emerald)]'
-                      : 'bg-[var(--glass-surface-2)] text-[var(--text-muted)]'
-                  }`}
-                >
-                  {settings?.driveOAuthConfigured ? settings.driveOAuthClientIdMask : '未单独配置'}
-                </span>
-              </div>
-              <p className="mt-2 text-[13px] text-[var(--text-muted)]">
-                如需更新 Drive OAuth 客户端密钥，请切换至「云盘自动挂载」页签填写并授权。
-              </p>
             </div>
           </div>
         )}

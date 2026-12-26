@@ -98,10 +98,12 @@ export class DriveCredentialManager {
     const trimmedSecret = input.clientSecret?.trim();
     if (Boolean(trimmedCid) !== Boolean(trimmedSecret)) {
       const current = this.db.getOAuthSecrets();
-      if (!current.driveClientId || !current.driveClientSecret) {
+      const currentCid = current.driveClientId || current.colabClientId;
+      const currentSecret = current.driveClientSecret || current.colabClientSecret;
+      if (!currentCid || !currentSecret) {
         throw new ColabApiError(
           'VALIDATION_ERROR',
-          'Google Drive OAuth Client ID 与 Client Secret 必须成对填写',
+          'Google OAuth Client ID 与 Client Secret 必须成对填写',
           400,
         );
       }
@@ -114,17 +116,19 @@ export class DriveCredentialManager {
     }
 
     const secrets = this.db.getOAuthSecrets();
-    if (!secrets.driveClientId || !secrets.driveClientSecret) {
+    const effectiveClientId = secrets.driveClientId || secrets.colabClientId;
+    const effectiveClientSecret = secrets.driveClientSecret || secrets.colabClientSecret;
+    if (!effectiveClientId || !effectiveClientSecret) {
       throw new ColabApiError(
         'VALIDATION_ERROR',
-        '尚未配置 Google Drive OAuth Client ID 与 Client Secret。请先填写 GCP Desktop Client 凭据，或改用「导入 rclone.conf / Token」免配模式。',
+        '尚未配置 Google OAuth Client ID 与 Client Secret，请先填写并保存客户端密钥。',
         400,
       );
     }
 
     const handle = await this.startOAuthFlowFn({
-      clientId: secrets.driveClientId,
-      clientSecret: secrets.driveClientSecret,
+      clientId: effectiveClientId,
+      clientSecret: effectiveClientSecret,
       scopes: [...DRIVE_OAUTH_SCOPES],
     });
 
@@ -145,8 +149,8 @@ export class DriveCredentialManager {
         }
 
         const { rcloneSectionIni, tokenJson } = buildRcloneIniFromOAuth({
-          clientId: secrets.driveClientId,
-          clientSecret: secrets.driveClientSecret,
+          clientId: effectiveClientId,
+          clientSecret: effectiveClientSecret,
           accessToken: result.tokens.accessToken,
           refreshToken: result.tokens.refreshToken,
           expiryDate: result.tokens.expiryDate,
@@ -171,8 +175,8 @@ export class DriveCredentialManager {
             source: 'oauth',
             remoteName: RCLONE_REMOTE_NAME,
             rcloneSectionIni,
-            clientId: secrets.driveClientId,
-            clientSecret: secrets.driveClientSecret,
+            clientId: effectiveClientId,
+            clientSecret: effectiveClientSecret,
             tokenJson,
           },
         });

@@ -3,12 +3,10 @@ import { ColabDeckProvider } from './api/ColabDeckContext';
 import { AccountsModal } from './components/AccountsModal';
 import { DriveConsentModal } from './components/DriveConsentModal';
 import { FileManagerDock } from './components/FileManagerDock';
-import { LaunchModal } from './components/LaunchModal';
 import { LedgerModal } from './components/LedgerModal';
 import { MonitorSidebar } from './components/MonitorSidebar';
 import { TerminalWorkspace } from './components/TerminalWorkspace';
 import { TopToolbar } from './components/TopToolbar';
-import { CommandPalette } from './ui/CommandPalette';
 import { GlassToastStack } from './ui/GlassToastStack';
 
 const Workbench: React.FC = () => {
@@ -23,23 +21,10 @@ const Workbench: React.FC = () => {
     string | null | undefined
   >(undefined);
   const [ledgerOpen, setLedgerOpen] = useState(false);
-  const [launchOpen, setLaunchOpen] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
 
   const openDriveSetup = useCallback((accountId: string | null = null) => {
     setDriveSetupTargetAccountId(accountId);
     setAccountsOpen(true);
-  }, []);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   useEffect(() => {
@@ -83,8 +68,6 @@ const Workbench: React.FC = () => {
         onToggleFiles={() => setShowFiles((v) => !v)}
         onOpenAccounts={() => setAccountsOpen(true)}
         onOpenLedger={() => setLedgerOpen(true)}
-        onOpenLaunch={() => setLaunchOpen(true)}
-        onOpenCommandPalette={() => setPaletteOpen(true)}
       />
 
       {/* Floating Bento Liquid Glass Islands */}
@@ -130,7 +113,7 @@ const Workbench: React.FC = () => {
                   }`}
                 />
               </div>
-              <div style={{ height: filesHeight }} className="w-full shrink-0 overflow-hidden">
+              <div style={{ height: filesHeight }} className="relative w-full shrink-0">
                 <FileManagerDock onOpenDriveSetup={openDriveSetup} />
               </div>
             </>
@@ -153,20 +136,7 @@ const Workbench: React.FC = () => {
         onConsumeDriveTarget={() => setDriveSetupTargetAccountId(undefined)}
       />
       <LedgerModal open={ledgerOpen} onClose={() => setLedgerOpen(false)} />
-      <LaunchModal open={launchOpen} onClose={() => setLaunchOpen(false)} />
       <DriveConsentModal onOpenDriveSetup={openDriveSetup} />
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        showSidebar={showSidebar}
-        showFiles={showFiles}
-        onToggleSidebar={() => setShowSidebar((v) => !v)}
-        onToggleFiles={() => setShowFiles((v) => !v)}
-        onOpenAccounts={() => setAccountsOpen(true)}
-        onOpenLedger={() => setLedgerOpen(true)}
-        onOpenLaunch={() => setLaunchOpen(true)}
-        onOpenDriveSetup={() => openDriveSetup(null)}
-      />
 
       <GlassToastStack />
     </div>

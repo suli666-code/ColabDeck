@@ -67,6 +67,7 @@ interface PendingExecution {
 }
 
 export interface DeepTelemetryResult {
+  cpuUtilPct?: number;
   gpus: GpuDeviceMetrics[];
   processes: CudaProcessInfo[];
   helperPid: number;

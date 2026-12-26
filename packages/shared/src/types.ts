@@ -123,6 +123,7 @@ export interface CudaProcessInfo {
 export interface TelemetrySnapshot {
   runtimeId: string;
   timestamp: string;
+  cpuUtilPct?: number;
   ramUsedMb: number;
   ramTotalMb: number;
   diskUsedGb: number;

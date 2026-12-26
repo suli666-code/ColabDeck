@@ -16,6 +16,7 @@ import {
   stripXssiPrefix,
 } from '../src/colab/errors.js';
 import { HelperKernelManager, HelperKernelSession } from '../src/colab/helper-kernel.js';
+import { MockColabAdapter } from '../src/colab/mock-adapter.js';
 import { assertDeletablePath } from '../src/colab/path-guard.js';
 import { buildRcloneIniFromOAuth, parseRcloneDriveInput } from '../src/colab/rclone-config.js';
 import { ConnectionRefresher } from '../src/colab/refresher.js';
@@ -2546,6 +2547,80 @@ describe('Colab OAuth config resolution & token recovery', () => {
         status: 'active',
         status_message: null,
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('falls back to unified Colab OAuth client credentials when starting Drive OAuth', async () => {
+    const dir = makeTempDir('colabdeck-drive-oauth-fallback-');
+    const config = loadConfig({
+      dataDir: dir,
+      initialMockMode: false,
+      envColabClientId: '',
+      envColabClientSecret: '',
+      envDriveClientId: '',
+      envDriveClientSecret: '',
+    });
+    const db = new ColabDeckDb(config);
+    const bus = new EventBus();
+    const startOAuthFlowFn = vi.fn().mockImplementation(async () => ({
+      state: 'drv-state-1',
+      authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+      waitForCompletion: Promise.resolve({
+        profile: { id: 'u1', email: 'unified@gmail.com', name: 'Unified User', avatarUrl: null },
+        scopes: ['https://www.googleapis.com/auth/drive'],
+        tokens: {
+          accessToken: 'acc-tok',
+          refreshToken: 'ref-tok',
+          expiryDate: Date.now() + 3600_000,
+          tokenType: 'Bearer',
+        },
+      }),
+      cancel: () => undefined,
+    }));
+
+    try {
+      db.updateSettings({
+        colabOAuthClientId: 'unified-cid.apps.googleusercontent.com',
+        colabOAuthClientSecret: 'unified-secret',
+      });
+      const mgr = new DriveCredentialManager(db, bus, { startOAuthFlowFn });
+      const res = await mgr.startDriveOAuth({ accountId: null, label: 'Unified Drive', isDefault: true });
+      expect(res.state).toBe('drv-state-1');
+      expect(startOAuthFlowFn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          clientId: 'unified-cid.apps.googleusercontent.com',
+          clientSecret: 'unified-secret',
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const creds = mgr.listCredentials();
+      expect(creds).toHaveLength(1);
+      expect(creds[0].driveEmail).toBe('unified@gmail.com');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('includes cpuUtilPct in [0, 100] from MockColabAdapter.getTelemetry', async () => {
+    const dir = makeTempDir('colabdeck-mock-cpu-');
+    const config = loadConfig({ dataDir: dir, initialMockMode: true });
+    const db = new ColabDeckDb(config);
+    try {
+      db.seedMockDataIfEmpty();
+      const accounts = new AccountManager(db);
+      const adapter = new MockColabAdapter({ db, accounts });
+      const activeAccount = accounts.getActiveAccount()!;
+      const rt = await adapter.assignRuntime(activeAccount.id, {
+        variant: 'DEFAULT',
+        accelerator: 'CPU',
+        shape: 'SHAPE_STANDARD',
+      });
+      const snap = await adapter.getTelemetry(rt.id, 'baseline');
+      expect(typeof snap.cpuUtilPct).toBe('number');
+      expect(snap.cpuUtilPct!).toBeGreaterThanOrEqual(0);
+      expect(snap.cpuUtilPct!).toBeLessThanOrEqual(100);
     } finally {
       db.close();
     }

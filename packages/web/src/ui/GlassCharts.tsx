@@ -2,6 +2,7 @@ import React, { useId, useMemo, useState } from 'react';
 
 export interface TelemetryPoint {
   time: string;
+  cpuUtil: number;
   gpuUtil: number;
   vramPct: number;
 }
@@ -19,10 +20,11 @@ function buildSmoothPath(points: Array<{ x: number; y: number }>): string {
   return d;
 }
 
-export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: number }> = ({
-  data,
-  height = 120,
-}) => {
+export const GlassTelemetryChart: React.FC<{
+  data: TelemetryPoint[];
+  height?: number;
+  showGpu?: boolean;
+}> = ({ data, height = 120, showGpu = true }) => {
   const uid = useId().replace(/:/g, '');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -35,6 +37,10 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
   const computed = useMemo(() => {
     const count = Math.max(1, data.length);
     const stepX = count > 1 ? viewW / (count - 1) : 0;
+    const cpuPts = data.map((p, i) => ({
+      x: count === 1 ? viewW / 2 : i * stepX,
+      y: padT + usableH * (1 - Math.max(0, Math.min(100, p.cpuUtil)) / 100),
+    }));
     const gpuPts = data.map((p, i) => ({
       x: count === 1 ? viewW / 2 : i * stepX,
       y: padT + usableH * (1 - Math.max(0, Math.min(100, p.gpuUtil)) / 100),
@@ -43,9 +49,14 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
       x: count === 1 ? viewW / 2 : i * stepX,
       y: padT + usableH * (1 - Math.max(0, Math.min(100, p.vramPct)) / 100),
     }));
+    const cpuLine = buildSmoothPath(cpuPts);
     const gpuLine = buildSmoothPath(gpuPts);
     const vramLine = buildSmoothPath(vramPts);
     const baseY = viewH - padB;
+    const cpuArea =
+      cpuPts.length > 1
+        ? `${cpuLine} L ${cpuPts[cpuPts.length - 1].x.toFixed(2)} ${baseY} L ${cpuPts[0].x.toFixed(2)} ${baseY} Z`
+        : '';
     const gpuArea =
       gpuPts.length > 1
         ? `${gpuLine} L ${gpuPts[gpuPts.length - 1].x.toFixed(2)} ${baseY} L ${gpuPts[0].x.toFixed(2)} ${baseY} Z`
@@ -54,12 +65,13 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
       vramPts.length > 1
         ? `${vramLine} L ${vramPts[vramPts.length - 1].x.toFixed(2)} ${baseY} L ${vramPts[0].x.toFixed(2)} ${baseY} Z`
         : '';
-    return { gpuPts, vramPts, gpuLine, vramLine, gpuArea, vramArea };
+    return { cpuPts, gpuPts, vramPts, cpuLine, gpuLine, vramLine, cpuArea, gpuArea, vramArea };
   }, [data, usableH, viewH]);
 
   if (data.length === 0) return null;
 
   const hovered = hoverIdx !== null ? data[hoverIdx] : null;
+  const hoveredCpuPt = hoverIdx !== null ? computed.cpuPts[hoverIdx] : null;
   const hoveredGpuPt = hoverIdx !== null ? computed.gpuPts[hoverIdx] : null;
   const hoveredVramPt = hoverIdx !== null ? computed.vramPts[hoverIdx] : null;
 
@@ -75,13 +87,21 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
     <div className="relative w-full select-none pt-1">
       <div className="mb-1.5 flex items-center justify-between text-[12.5px] text-[var(--text-muted)]">
         <div className="flex items-center gap-3">
+          {showGpu && (
+            <>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-[var(--accent-primary)]" />
+                GPU
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-[var(--accent-emerald)]" />
+                VRAM
+              </span>
+            </>
+          )}
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[var(--accent-primary)]" />
-            GPU
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[var(--accent-emerald)]" />
-            VRAM
+            <span className="h-2 w-2 rounded-full bg-[var(--accent-violet)]" />
+            CPU
           </span>
         </div>
         <span className="font-mono text-[12.5px]">
@@ -98,6 +118,10 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
         onMouseLeave={() => setHoverIdx(null)}
       >
         <defs>
+          <linearGradient id={`cpuGrad-${uid}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--accent-violet)" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="var(--accent-violet)" stopOpacity="0.01" />
+          </linearGradient>
           <linearGradient id={`gpuGrad-${uid}`} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.38" />
             <stop offset="100%" stopColor="var(--accent-primary)" stopOpacity="0.02" />
@@ -124,10 +148,25 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
           );
         })}
 
-        {computed.vramArea && <path d={computed.vramArea} fill={`url(#vramGrad-${uid})`} />}
-        {computed.gpuArea && <path d={computed.gpuArea} fill={`url(#gpuGrad-${uid})`} />}
+        {computed.cpuArea && <path d={computed.cpuArea} fill={`url(#cpuGrad-${uid})`} />}
+        {showGpu && computed.vramArea && (
+          <path d={computed.vramArea} fill={`url(#vramGrad-${uid})`} />
+        )}
+        {showGpu && computed.gpuArea && (
+          <path d={computed.gpuArea} fill={`url(#gpuGrad-${uid})`} />
+        )}
 
-        {computed.vramLine && (
+        {computed.cpuLine && (
+          <path
+            d={computed.cpuLine}
+            fill="none"
+            stroke="var(--accent-violet)"
+            strokeWidth="2"
+            strokeLinecap="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        )}
+        {showGpu && computed.vramLine && (
           <path
             d={computed.vramLine}
             fill="none"
@@ -137,7 +176,7 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
             vectorEffect="non-scaling-stroke"
           />
         )}
-        {computed.gpuLine && (
+        {showGpu && computed.gpuLine && (
           <path
             d={computed.gpuLine}
             fill="none"
@@ -148,11 +187,11 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
           />
         )}
 
-        {hoveredGpuPt && hoveredVramPt && (
+        {hoveredCpuPt && (
           <>
             <line
-              x1={hoveredGpuPt.x}
-              x2={hoveredGpuPt.x}
+              x1={hoveredCpuPt.x}
+              x2={hoveredCpuPt.x}
               y1={padT}
               y2={viewH - padB}
               stroke="var(--border-strong)"
@@ -160,29 +199,46 @@ export const GlassTelemetryChart: React.FC<{ data: TelemetryPoint[]; height?: nu
               vectorEffect="non-scaling-stroke"
             />
             <circle
-              cx={hoveredVramPt.x}
-              cy={hoveredVramPt.y}
+              cx={hoveredCpuPt.x}
+              cy={hoveredCpuPt.y}
               r="3.8"
-              fill="var(--accent-emerald)"
+              fill="var(--accent-violet)"
               stroke="var(--bg-canvas)"
               strokeWidth="1.5"
             />
-            <circle
-              cx={hoveredGpuPt.x}
-              cy={hoveredGpuPt.y}
-              r="4.2"
-              fill="var(--accent-primary)"
-              stroke="var(--bg-canvas)"
-              strokeWidth="1.5"
-            />
+            {showGpu && hoveredVramPt && (
+              <circle
+                cx={hoveredVramPt.x}
+                cy={hoveredVramPt.y}
+                r="3.8"
+                fill="var(--accent-emerald)"
+                stroke="var(--bg-canvas)"
+                strokeWidth="1.5"
+              />
+            )}
+            {showGpu && hoveredGpuPt && (
+              <circle
+                cx={hoveredGpuPt.x}
+                cy={hoveredGpuPt.y}
+                r="4.2"
+                fill="var(--accent-primary)"
+                stroke="var(--bg-canvas)"
+                strokeWidth="1.5"
+              />
+            )}
           </>
         )}
       </svg>
 
       {hovered && (
         <div className="glass-elevated pointer-events-none absolute right-0 top-7 rounded-xl px-2.5 py-1.5 font-mono text-[12.5px] leading-snug">
-          <div className="text-[var(--accent-primary)]">GPU {hovered.gpuUtil}%</div>
-          <div className="text-[var(--accent-emerald)]">VRAM {hovered.vramPct}%</div>
+          {showGpu && (
+            <>
+              <div className="text-[var(--accent-primary)]">GPU {hovered.gpuUtil}%</div>
+              <div className="text-[var(--accent-emerald)]">VRAM {hovered.vramPct}%</div>
+            </>
+          )}
+          <div className="text-[var(--accent-violet)]">CPU {hovered.cpuUtil}%</div>
         </div>
       )}
     </div>
