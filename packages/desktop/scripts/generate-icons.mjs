@@ -5,6 +5,10 @@ import zlib from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const assetsDir = path.resolve(__dirname, '..', 'assets');
+const masterPath = path.join(assetsDir, 'icon-master.png');
+const webPublicDir = path.resolve(__dirname, '..', '..', 'web', 'public');
+
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 function crc32(buf) {
   let crc = 0xffffffff;
@@ -46,116 +50,228 @@ function encodePng(width, height, rgba) {
   ihdr[12] = 0;
 
   const idat = zlib.deflateSync(raw, { level: 9 });
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-
   return Buffer.concat([
-    signature,
+    PNG_SIGNATURE,
     pngChunk('IHDR', ihdr),
     pngChunk('IDAT', idat),
     pngChunk('IEND', Buffer.alloc(0)),
   ]);
 }
 
-function blendPixel(buf, width, x, y, r, g, b, a) {
-  if (x < 0 || y < 0 || x >= width) return;
-  const idx = (y * width + x) * 4;
-  if (idx + 3 >= buf.length) return;
-  const srcA = a / 255;
-  const dstA = buf[idx + 3] / 255;
-  const outA = srcA + dstA * (1 - srcA);
-  if (outA <= 0) return;
-  buf[idx] = Math.round((r * srcA + buf[idx] * dstA * (1 - srcA)) / outA);
-  buf[idx + 1] = Math.round((g * srcA + buf[idx + 1] * dstA * (1 - srcA)) / outA);
-  buf[idx + 2] = Math.round((b * srcA + buf[idx + 2] * dstA * (1 - srcA)) / outA);
-  buf[idx + 3] = Math.round(outA * 255);
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
 }
 
-function drawDeckIcon(size) {
-  const rgba = Buffer.alloc(size * size * 4);
-  const pad = size * 0.06;
-  const radius = size * 0.22;
-  const minC = pad;
-  const maxC = size - pad;
+function decodePngRgba(buffer) {
+  if (buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error('Invalid PNG signature in icon-master.png');
+  }
 
-  const insideRoundedRect = (x, y) => {
-    if (x < minC || x > maxC || y < minC || y > maxC) return false;
-    const cx = x < minC + radius ? minC + radius : x > maxC - radius ? maxC - radius : x;
-    const cy = y < minC + radius ? minC + radius : y > maxC - radius ? maxC - radius : y;
-    const dx = x - cx;
-    const dy = y - cy;
-    return dx * dx + dy * dy <= radius * radius;
-  };
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idatChunks = [];
 
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      if (!insideRoundedRect(x + 0.5, y + 0.5)) continue;
-      const t = (x + y) / (2 * size);
-      // Deep navy -> Colab/Deck electric blue gradient
-      const r = Math.round(15 + t * 14);
-      const g = Math.round(28 + t * 94);
-      const b = Math.round(70 + t * 165);
-      blendPixel(rgba, size, x, y, r, g, b, 255);
+  while (offset + 8 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > buffer.length) {
+      throw new Error(`Truncated PNG chunk: ${type}`);
+    }
+    const data = buffer.subarray(dataStart, dataEnd);
+    offset = dataEnd + 4;
+
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      interlace = data[12];
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
     }
   }
 
-  // Subtle top highlight border
-  const stroke = Math.max(1, Math.round(size * 0.03));
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      if (!insideRoundedRect(x + 0.5, y + 0.5)) continue;
-      const inner =
-        x >= minC + stroke &&
-        x <= maxC - stroke &&
-        y >= minC + stroke &&
-        y <= maxC - stroke &&
-        insideRoundedRect(
-          x < minC + radius ? x + stroke : x > maxC - radius ? x - stroke : x,
-          y < minC + radius ? y + stroke : y > maxC - radius ? y - stroke : y,
-        );
-      if (!inner) {
-        blendPixel(rgba, size, x, y, 125, 211, 252, 110);
+  if (bitDepth !== 8 || colorType !== 6 || interlace !== 0) {
+    throw new Error(
+      `Unsupported icon-master.png format (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace}); expected non-interlaced 8-bit RGBA.`,
+    );
+  }
+
+  const bpp = 4;
+  const stride = width * bpp;
+  const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  const rgba = Buffer.alloc(height * stride);
+
+  let inOffset = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = inflated[inOffset++];
+    const rowOut = y * stride;
+    const prevRowOut = (y - 1) * stride;
+
+    for (let x = 0; x < stride; x++) {
+      const rawVal = inflated[inOffset++];
+      const left = x >= bpp ? rgba[rowOut + x - bpp] : 0;
+      const up = y > 0 ? rgba[prevRowOut + x] : 0;
+      const upLeft = x >= bpp && y > 0 ? rgba[prevRowOut + x - bpp] : 0;
+
+      let recon = rawVal;
+      if (filter === 0) {
+        recon = rawVal;
+      } else if (filter === 1) {
+        recon = (rawVal + left) & 0xff;
+      } else if (filter === 2) {
+        recon = (rawVal + up) & 0xff;
+      } else if (filter === 3) {
+        recon = (rawVal + ((left + up) >> 1)) & 0xff;
+      } else if (filter === 4) {
+        recon = (rawVal + paethPredictor(left, up, upLeft)) & 0xff;
+      } else {
+        throw new Error(`Unsupported PNG filter type ${filter} at row ${y}`);
+      }
+      rgba[rowOut + x] = recon;
+    }
+  }
+
+  return { width, height, rgba };
+}
+
+function sinc(x) {
+  if (x === 0) return 1;
+  const px = Math.PI * x;
+  return Math.sin(px) / px;
+}
+
+function lanczos3(x) {
+  if (Math.abs(x) >= 3) return 0;
+  return sinc(x) * sinc(x / 3);
+}
+
+function buildWeights(srcSize, dstSize) {
+  const scale = srcSize / dstSize;
+  const support = scale > 1 ? 3 * scale : 3;
+  const invScale = scale > 1 ? 1 / scale : 1;
+  const table = new Array(dstSize);
+
+  for (let i = 0; i < dstSize; i++) {
+    const center = (i + 0.5) * scale - 0.5;
+    const start = Math.max(0, Math.floor(center - support));
+    const end = Math.min(srcSize - 1, Math.ceil(center + support));
+    const indices = [];
+    const weights = [];
+    let sum = 0;
+
+    for (let j = start; j <= end; j++) {
+      const w = lanczos3((j - center) * invScale);
+      if (w !== 0) {
+        indices.push(j);
+        weights.push(w);
+        sum += w;
+      }
+    }
+
+    if (sum !== 0) {
+      for (let k = 0; k < weights.length; k++) {
+        weights[k] /= sum;
+      }
+    }
+    table[i] = { indices, weights };
+  }
+  return table;
+}
+
+function resampleRgbaLanczos3(src, srcW, srcH, dstW, dstH) {
+  if (srcW === dstW && srcH === dstH) {
+    return Buffer.from(src);
+  }
+
+  // Convert to premultiplied float RGBA to prevent dark-halo fringing at transparent edges
+  const pmSrc = new Float32Array(srcW * srcH * 4);
+  for (let i = 0; i < srcW * srcH * 4; i += 4) {
+    const a = src[i + 3] / 255;
+    pmSrc[i] = src[i] * a;
+    pmSrc[i + 1] = src[i + 1] * a;
+    pmSrc[i + 2] = src[i + 2] * a;
+    pmSrc[i + 3] = a;
+  }
+
+  // Pass 1: horizontal
+  const xWeights = buildWeights(srcW, dstW);
+  const horiz = new Float32Array(dstW * srcH * 4);
+  for (let y = 0; y < srcH; y++) {
+    const srcRow = y * srcW * 4;
+    const dstRow = y * dstW * 4;
+    for (let x = 0; x < dstW; x++) {
+      const { indices, weights } = xWeights[x];
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      for (let k = 0; k < indices.length; k++) {
+        const sIdx = srcRow + indices[k] * 4;
+        const w = weights[k];
+        r += pmSrc[sIdx] * w;
+        g += pmSrc[sIdx + 1] * w;
+        b += pmSrc[sIdx + 2] * w;
+        a += pmSrc[sIdx + 3] * w;
+      }
+      const dIdx = dstRow + x * 4;
+      horiz[dIdx] = r;
+      horiz[dIdx + 1] = g;
+      horiz[dIdx + 2] = b;
+      horiz[dIdx + 3] = a;
+    }
+  }
+
+  // Pass 2: vertical + unpremultiply
+  const yWeights = buildWeights(srcH, dstH);
+  const out = Buffer.alloc(dstW * dstH * 4);
+  for (let y = 0; y < dstH; y++) {
+    const { indices, weights } = yWeights[y];
+    const dstRow = y * dstW * 4;
+    for (let x = 0; x < dstW; x++) {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      for (let k = 0; k < indices.length; k++) {
+        const sIdx = (indices[k] * dstW + x) * 4;
+        const w = weights[k];
+        r += horiz[sIdx] * w;
+        g += horiz[sIdx + 1] * w;
+        b += horiz[sIdx + 2] * w;
+        a += horiz[sIdx + 3] * w;
+      }
+      const dIdx = dstRow + x * 4;
+      const clampedA = Math.max(0, Math.min(1, a));
+      if (clampedA <= 1 / 510) {
+        out[dIdx] = 0;
+        out[dIdx + 1] = 0;
+        out[dIdx + 2] = 0;
+        out[dIdx + 3] = 0;
+      } else {
+        out[dIdx] = Math.max(0, Math.min(255, Math.round(r / clampedA)));
+        out[dIdx + 1] = Math.max(0, Math.min(255, Math.round(g / clampedA)));
+        out[dIdx + 2] = Math.max(0, Math.min(255, Math.round(b / clampedA)));
+        out[dIdx + 3] = Math.max(0, Math.min(255, Math.round(clampedA * 255)));
       }
     }
   }
 
-  // Draw stylized terminal prompt ">" + "_" + GPU activity bars
-  const unit = size / 64;
-  const drawRect = (x0, y0, x1, y1, r, g, b, a = 255) => {
-    const ix0 = Math.max(0, Math.floor(x0));
-    const iy0 = Math.max(0, Math.floor(y0));
-    const ix1 = Math.min(size - 1, Math.ceil(x1));
-    const iy1 = Math.min(size - 1, Math.ceil(y1));
-    for (let py = iy0; py <= iy1; py++) {
-      for (let px = ix0; px <= ix1; px++) {
-        blendPixel(rgba, size, px, py, r, g, b, a);
-      }
-    }
-  };
-
-  // Top bar dots (ColabDeck terminal frame)
-  drawRect(13 * unit, 15 * unit, 51 * unit, 49 * unit, 10, 20, 42, 175);
-
-  // Chevron ">"
-  const thick = Math.max(1.5, 3.2 * unit);
-  for (let y = Math.floor(22 * unit); y <= Math.ceil(40 * unit); y++) {
-    for (let x = Math.floor(17 * unit); x <= Math.ceil(33 * unit); x++) {
-      const cy = 31 * unit;
-      const dx = (x - 18 * unit) / (12 * unit);
-      const dy = Math.abs(y - cy) / (9 * unit);
-      if (dx >= 0 && dx <= 1.05 && Math.abs(dx - (1 - dy)) * 12 * unit < thick * 0.75) {
-        blendPixel(rgba, size, x, y, 56, 189, 248, 255);
-      }
-    }
-  }
-
-  // Command cursor bar "_"
-  drawRect(33 * unit, 37 * unit, 46 * unit, 40.5 * unit, 74, 222, 128, 255);
-
-  // Accent telemetry bar on top-right of inner frame
-  drawRect(34 * unit, 21 * unit, 46 * unit, 24 * unit, 250, 204, 21, 240);
-  drawRect(38 * unit, 26.5 * unit, 46 * unit, 29.5 * unit, 56, 189, 248, 220);
-
-  return encodePng(size, size, rgba);
+  return out;
 }
 
 function buildIco(pngBuffersBySize) {
@@ -185,21 +301,27 @@ function buildIco(pngBuffersBySize) {
   return Buffer.concat([header, ...dirEntries, ...pngBuffersBySize.map((item) => item.png)]);
 }
 
+if (!fs.existsSync(masterPath)) {
+  throw new Error(`Missing master icon file: ${masterPath}`);
+}
+
+const master = decodePngRgba(fs.readFileSync(masterPath));
+const icoSizes = [256, 128, 64, 48, 32, 24, 16];
+const pngBySize = new Map();
+
+for (const size of icoSizes) {
+  const resized = resampleRgbaLanczos3(master.rgba, master.width, master.height, size, size);
+  pngBySize.set(size, encodePng(size, size, resized));
+}
+
+const ico = buildIco(icoSizes.map((size) => ({ size, png: pngBySize.get(size) })));
+
 fs.mkdirSync(assetsDir, { recursive: true });
+fs.mkdirSync(webPublicDir, { recursive: true });
 
-const png256 = drawDeckIcon(256);
-const png64 = drawDeckIcon(64);
-const png32 = drawDeckIcon(32);
-const png16 = drawDeckIcon(16);
-
-const ico = buildIco([
-  { size: 256, png: png256 },
-  { size: 64, png: png64 },
-  { size: 32, png: png32 },
-  { size: 16, png: png16 },
-]);
-
-fs.writeFileSync(path.join(assetsDir, 'icon.png'), png256);
-fs.writeFileSync(path.join(assetsDir, 'tray.png'), png32);
+fs.writeFileSync(path.join(assetsDir, 'icon.png'), pngBySize.get(256));
+fs.writeFileSync(path.join(assetsDir, 'tray.png'), pngBySize.get(32));
 fs.writeFileSync(path.join(assetsDir, 'icon.ico'), ico);
-console.log('[ColabDeck] Generated desktop icons in', assetsDir);
+fs.writeFileSync(path.join(webPublicDir, 'favicon.png'), pngBySize.get(64));
+
+console.log('[ColabDeck] Generated desktop icons and web favicon from icon-master.png');
