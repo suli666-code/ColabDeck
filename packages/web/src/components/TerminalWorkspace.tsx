@@ -6,20 +6,22 @@ import type {
 } from '@colab-deck/shared';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { Terminal, type ITheme } from '@xterm/xterm';
+import { Terminal } from '@xterm/xterm';
 import { Loader2, Plus, RotateCcw, Terminal as TerminalIcon, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   relaunchPreemptedRuntime,
   useAccounts,
+  useDarkTerminalOnLight,
+  useEffectiveTheme,
   usePreemptedNotice,
   useRelaunchingPreempted,
   useRuntimes,
   useSelectedRuntime,
-  useTheme,
   type ThemeMode,
 } from '../store/workbenchStore';
+import { getTerminalTheme } from '../themes/terminalThemes';
 
 interface TermTab {
   id: string;
@@ -61,67 +63,16 @@ function stripTerminalAutoResponses(
   return out;
 }
 
-const DARK_GLASS_TERMINAL_THEME: ITheme = {
-  background: '#070c17',
-  foreground: '#e8f0fc',
-  cursor: '#5cc8ff',
-  cursorAccent: '#070c17',
-  selectionBackground: 'rgba(92, 200, 255, 0.28)',
-  black: '#1e293b',
-  red: '#fb7185',
-  green: '#3ee3a8',
-  yellow: '#fbbf24',
-  blue: '#60a5fa',
-  magenta: '#c084fc',
-  cyan: '#22d3ee',
-  white: '#e2e8f0',
-  brightBlack: '#6e809e',
-  brightRed: '#fda4af',
-  brightGreen: '#6ee7b7',
-  brightYellow: '#fde68a',
-  brightBlue: '#93c5fd',
-  brightMagenta: '#d8b4fe',
-  brightCyan: '#67e8f9',
-  brightWhite: '#ffffff',
-};
-
-const LIGHT_CRYSTAL_TERMINAL_THEME: ITheme = {
-  background: '#e3ebf6',
-  foreground: '#0d1526',
-  cursor: '#0284c7',
-  cursorAccent: '#e3ebf6',
-  selectionBackground: 'rgba(2, 132, 199, 0.24)',
-  black: '#0f172a',
-  red: '#be123c',
-  green: '#047857',
-  yellow: '#b45309',
-  blue: '#1d4ed8',
-  magenta: '#7e22ce',
-  cyan: '#0e7490',
-  white: '#334155',
-  brightBlack: '#475569',
-  brightRed: '#e11d48',
-  brightGreen: '#059669',
-  brightYellow: '#d97706',
-  brightBlue: '#2563eb',
-  brightMagenta: '#9333ea',
-  brightCyan: '#0891b2',
-  brightWhite: '#1e293b',
-};
-
-function getTerminalTheme(theme: ThemeMode): ITheme {
-  return theme === 'light' ? LIGHT_CRYSTAL_TERMINAL_THEME : DARK_GLASS_TERMINAL_THEME;
-}
-
 const RESIZE_DEBOUNCE_MS = 80;
 
 const TerminalPane: React.FC<{
   tab: TermTab;
   active: boolean;
   theme: ThemeMode;
+  darkTerminalOnLight: boolean;
   runtimeLive: boolean;
   closingTabIdsRef: React.MutableRefObject<Set<string>>;
-}> = ({ tab, active, theme, runtimeLive, closingTabIdsRef }) => {
+}> = ({ tab, active, theme, darkTerminalOnLight, runtimeLive, closingTabIdsRef }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -131,8 +82,10 @@ const TerminalPane: React.FC<{
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const runtimeLiveRef = useRef(runtimeLive);
   const themeRef = useRef(theme);
+  const darkTerminalRef = useRef(darkTerminalOnLight);
   runtimeLiveRef.current = runtimeLive;
   themeRef.current = theme;
+  darkTerminalRef.current = darkTerminalOnLight;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -144,7 +97,7 @@ const TerminalPane: React.FC<{
       fontSize: 15.5,
       lineHeight: 1.38,
       fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Consolas, monospace',
-      theme: getTerminalTheme(themeRef.current),
+      theme: getTerminalTheme(themeRef.current, darkTerminalRef.current),
     });
     const fitAddon = new FitAddon();
     const linksAddon = new WebLinksAddon();
@@ -290,9 +243,9 @@ const TerminalPane: React.FC<{
 
   useEffect(() => {
     if (termRef.current) {
-      termRef.current.options.theme = getTerminalTheme(theme);
+      termRef.current.options.theme = getTerminalTheme(theme, darkTerminalOnLight);
     }
-  }, [theme]);
+  }, [theme, darkTerminalOnLight]);
 
   useEffect(() => {
     if (active) {
@@ -338,7 +291,8 @@ export const TerminalWorkspace: React.FC = () => {
   const accounts = useAccounts();
   const preemptedNotice = usePreemptedNotice();
   const relaunchingPreempted = useRelaunchingPreempted();
-  const theme = useTheme();
+  const theme = useEffectiveTheme();
+  const darkTerminalOnLight = useDarkTerminalOnLight();
 
   const [tabs, setTabs] = useState<TermTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -590,6 +544,7 @@ export const TerminalWorkspace: React.FC = () => {
               tab={tab}
               active={tab.id === activeTabId}
               theme={theme}
+              darkTerminalOnLight={darkTerminalOnLight}
               runtimeLive={liveIds.has(tab.runtimeId)}
               closingTabIdsRef={closingTabIdsRef}
             />

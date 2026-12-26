@@ -1,3 +1,4 @@
+import type { ThemeId } from '@colab-deck/shared';
 import type { DriveCredentialManager } from './auth/drive-credentials.js';
 import type { AccountManager } from './auth/manager.js';
 import type { ColabBackendAdapter, LiveColabAdapter } from './colab/adapter.js';
@@ -21,7 +22,7 @@ export interface DesktopHooks {
   isFramelessWindow?: boolean;
   onOpenExternal?: (url: string) => void;
   onFocusWindow?: () => void;
-  onThemeChanged?: (theme: 'dark' | 'light') => void;
+  onThemeChanged?: (theme: ThemeId) => void;
 }
 
 export interface AppContext {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, Menu, Notification, shell, Tray, nativeImage } from 'electron';
+import { DESKTOP_THEME_CHROME, type ThemeId } from '@colab-deck/shared';
 import { buildServerApp, type ColabDeckApp } from '@colab-deck/server/app';
 import { loadConfig } from '@colab-deck/server/config';
 import {
@@ -33,7 +34,7 @@ let tray: Tray | null = null;
 let serverApp: ColabDeckApp | null = null;
 let baseUrl = '';
 let isQuitting = false;
-let currentTheme: 'dark' | 'light' = 'dark';
+let currentTheme: ThemeId = 'dark';
 
 function resolveDesktopAssets() {
   const isPackaged = app.isPackaged;
@@ -89,6 +90,7 @@ function showDesktopNotification(title: string, body: string, iconPath?: string)
 function createMainWindow(showImmediately: boolean) {
   const { windowIconPath } = resolveDesktopAssets();
   const isWin = process.platform === 'win32';
+  const chrome = DESKTOP_THEME_CHROME[currentTheme] ?? DESKTOP_THEME_CHROME.dark;
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -97,13 +99,13 @@ function createMainWindow(showImmediately: boolean) {
     show: showImmediately,
     title: 'ColabDeck 工作台',
     autoHideMenuBar: true,
-    backgroundColor: currentTheme === 'light' ? '#edf1f7' : '#060a12',
+    backgroundColor: chrome.backgroundColor,
     ...(isWin
       ? {
           titleBarStyle: 'hidden' as const,
           titleBarOverlay: {
             color: '#00000000',
-            symbolColor: currentTheme === 'light' ? '#0f172a' : '#f1f5f9',
+            symbolColor: chrome.symbolColor,
             height: 52,
           },
         }
@@ -311,11 +313,12 @@ app.whenReady().then(async () => {
       },
       onThemeChanged: (theme) => {
         currentTheme = theme;
+        const chrome = DESKTOP_THEME_CHROME[theme] ?? DESKTOP_THEME_CHROME.dark;
         if (mainWindow && !mainWindow.isDestroyed() && process.platform === 'win32') {
-          mainWindow.setBackgroundColor(theme === 'light' ? '#edf1f7' : '#060a12');
+          mainWindow.setBackgroundColor(chrome.backgroundColor);
           mainWindow.setTitleBarOverlay({
             color: '#00000000',
-            symbolColor: theme === 'light' ? '#0f172a' : '#f1f5f9',
+            symbolColor: chrome.symbolColor,
             height: 52,
           });
         }

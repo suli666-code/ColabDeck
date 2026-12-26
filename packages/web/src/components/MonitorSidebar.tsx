@@ -172,7 +172,7 @@ export const MonitorSidebar: React.FC = () => {
                   label="计算负载"
                   valueText={`${primaryGpu.utilizationGpuPct}%`}
                   pct={primaryGpu.utilizationGpuPct}
-                  gradientClass="bg-gradient-to-r from-sky-400 to-blue-500"
+                  gradientClass="[background:var(--meter-primary)]"
                   accentColorClass="text-[var(--accent-primary)]"
                 />
 
@@ -180,7 +180,7 @@ export const MonitorSidebar: React.FC = () => {
                   label="显存 (VRAM)"
                   valueText={`${(primaryGpu.memoryUsedMb / 1024).toFixed(1)} / ${(primaryGpu.memoryTotalMb / 1024).toFixed(0)} GB`}
                   pct={vramPct}
-                  gradientClass="bg-gradient-to-r from-emerald-400 to-teal-500"
+                  gradientClass="[background:var(--meter-emerald)]"
                   accentColorClass="text-[var(--accent-emerald)]"
                 />
 
@@ -214,7 +214,7 @@ export const MonitorSidebar: React.FC = () => {
               label="CPU"
               valueText={latest ? `${cpuPct}%` : '--'}
               pct={cpuPct}
-              gradientClass="bg-gradient-to-r from-purple-400 to-violet-500"
+              gradientClass="[background:var(--meter-violet)]"
               accentColorClass="text-[var(--accent-violet)]"
             />
             <LiquidMeter
@@ -225,7 +225,7 @@ export const MonitorSidebar: React.FC = () => {
                   : '--'
               }
               pct={ramPct}
-              gradientClass="bg-gradient-to-r from-violet-400 to-indigo-500"
+              gradientClass="[background:var(--meter-indigo)]"
             />
             <LiquidMeter
               label={
@@ -236,7 +236,7 @@ export const MonitorSidebar: React.FC = () => {
               }
               valueText={latest ? `${latest.diskUsedGb} / ${latest.diskTotalGb} GB` : '--'}
               pct={diskPct}
-              gradientClass="bg-gradient-to-r from-cyan-400 to-sky-500"
+              gradientClass="[background:var(--meter-cyan)]"
             />
           </div>
 

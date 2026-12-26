@@ -1,22 +1,25 @@
-import type {
-  AcceleratorModel,
-  AccountSummary,
-  AppSettings,
-  CapyIntegrationStatus,
-  CodexIntegrationStatus,
-  DriveCredentialSummary,
-  LedgerSummary,
-  PreemptedRuntimeNotice,
-  RuntimeInstance,
-  RuntimeQueueState,
-  ServerEvent,
-  TelemetrySnapshot,
-  TransferTask,
+import {
+  isLightTheme,
+  isThemeId,
+  type AcceleratorModel,
+  type AccountSummary,
+  type AppSettings,
+  type CapyIntegrationStatus,
+  type CodexIntegrationStatus,
+  type DriveCredentialSummary,
+  type LedgerSummary,
+  type PreemptedRuntimeNotice,
+  type RuntimeInstance,
+  type RuntimeQueueState,
+  type ServerEvent,
+  type TelemetrySnapshot,
+  type ThemeId,
+  type TransferTask,
 } from '@colab-deck/shared';
 import { api } from '../api/client';
 import { createStore, useStoreSelector } from './createStore';
 
-export type ThemeMode = 'dark' | 'light';
+export type ThemeMode = ThemeId;
 
 export interface PendingDriveAuth {
   runtimeId: string;
@@ -33,6 +36,8 @@ export interface ToastMessage {
 
 export interface WorkbenchState {
   theme: ThemeMode;
+  previewTheme: ThemeMode | null;
+  darkTerminalOnLight: boolean;
   wsConnected: boolean;
   accounts: AccountSummary[];
   refreshingCcu: boolean;
@@ -52,24 +57,54 @@ export interface WorkbenchState {
   driveCredentials: DriveCredentialSummary[];
 }
 
+const THEME_STORAGE_KEY = 'colabdeck.theme';
+const DARK_TERM_STORAGE_KEY = 'colabdeck.darkTerminalOnLight';
+
 function readInitialTheme(): ThemeMode {
   try {
-    const saved = window.localStorage.getItem('colabdeck.theme');
-    if (saved === 'light' || saved === 'dark') return saved;
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (isThemeId(saved)) return saved;
   } catch {
     // Ignore storage access errors
   }
   return 'dark';
 }
 
-export function applyDocumentTheme(theme: ThemeMode, notifyDesktop = true): void {
+function readInitialDarkTerminalOnLight(): boolean {
+  try {
+    return window.localStorage.getItem(DARK_TERM_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export interface ApplyThemeOptions {
+  persist?: boolean;
+  notifyDesktop?: boolean;
+  darkTerminalOnLight?: boolean;
+}
+
+export function applyDocumentTheme(
+  theme: ThemeMode,
+  options: boolean | ApplyThemeOptions = true,
+): void {
+  const opts: ApplyThemeOptions =
+    typeof options === 'boolean' ? { persist: options, notifyDesktop: options } : options;
+  const persist = opts.persist ?? true;
+  const notifyDesktop = opts.notifyDesktop ?? true;
+  const darkTermOnLight = opts.darkTerminalOnLight ?? readInitialDarkTerminalOnLight();
+
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.terminalTone =
+      isLightTheme(theme) && darkTermOnLight ? 'dark' : 'auto';
   }
-  try {
-    window.localStorage.setItem('colabdeck.theme', theme);
-  } catch {
-    // Ignore storage access errors
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage access errors
+    }
   }
   if (notifyDesktop && typeof fetch !== 'undefined') {
     void fetch('/api/desktop/theme', {
@@ -81,12 +116,18 @@ export function applyDocumentTheme(theme: ThemeMode, notifyDesktop = true): void
 }
 
 const initialTheme = typeof window !== 'undefined' ? readInitialTheme() : 'dark';
+const initialDarkTerminalOnLight =
+  typeof window !== 'undefined' ? readInitialDarkTerminalOnLight() : false;
 if (typeof document !== 'undefined') {
   document.documentElement.dataset.theme = initialTheme;
+  document.documentElement.dataset.terminalTone =
+    isLightTheme(initialTheme) && initialDarkTerminalOnLight ? 'dark' : 'auto';
 }
 
 export const workbenchStore = createStore<WorkbenchState>({
   theme: initialTheme,
+  previewTheme: null,
+  darkTerminalOnLight: initialDarkTerminalOnLight,
   wsConnected: false,
   accounts: [],
   refreshingCcu: false,
@@ -119,12 +160,43 @@ export function shallowEqualArray<T>(a: readonly T[], b: readonly T[]): boolean 
 
 // Actions
 export function setTheme(theme: ThemeMode): void {
-  workbenchStore.setState({ theme });
-  applyDocumentTheme(theme, true);
+  const { darkTerminalOnLight } = workbenchStore.getState();
+  workbenchStore.setState({ theme, previewTheme: null });
+  applyDocumentTheme(theme, {
+    persist: true,
+    notifyDesktop: true,
+    darkTerminalOnLight,
+  });
+}
+
+export function setPreviewTheme(previewTheme: ThemeMode | null): void {
+  const state = workbenchStore.getState();
+  if (state.previewTheme === previewTheme) return;
+  workbenchStore.setState({ previewTheme });
+  applyDocumentTheme(previewTheme ?? state.theme, {
+    persist: false,
+    notifyDesktop: false,
+    darkTerminalOnLight: state.darkTerminalOnLight,
+  });
+}
+
+export function setDarkTerminalOnLight(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(DARK_TERM_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage access errors
+  }
+  const state = workbenchStore.getState();
+  workbenchStore.setState({ darkTerminalOnLight: enabled });
+  applyDocumentTheme(state.previewTheme ?? state.theme, {
+    persist: false,
+    notifyDesktop: false,
+    darkTerminalOnLight: enabled,
+  });
 }
 
 export function toggleTheme(): void {
-  setTheme(workbenchStore.getState().theme === 'dark' ? 'light' : 'dark');
+  setTheme(isLightTheme(workbenchStore.getState().theme) ? 'dark' : 'light');
 }
 
 export function setSelectedRuntimeId(id: string | null): void {
@@ -430,6 +502,14 @@ export function handleServerEvent(event: ServerEvent): void {
 // Fine-grained React hooks (isolate high-frequency telemetry & transfer ticks)
 export function useTheme(): ThemeMode {
   return useStoreSelector(workbenchStore, (s) => s.theme);
+}
+
+export function useEffectiveTheme(): ThemeMode {
+  return useStoreSelector(workbenchStore, (s) => s.previewTheme ?? s.theme);
+}
+
+export function useDarkTerminalOnLight(): boolean {
+  return useStoreSelector(workbenchStore, (s) => s.darkTerminalOnLight);
 }
 
 export function useWsConnected(): boolean {

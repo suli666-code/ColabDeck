@@ -26,10 +26,16 @@ export const GlassSwitch: React.FC<{
       </div>
 
       <span
-        className={`relative flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors duration-200 ${
+        style={
           checked
-            ? 'bg-gradient-to-r from-sky-400 to-cyan-400 shadow-[inset_0_1px_1px_rgba(255,255,255,0.45),0_4px_14px_-4px_rgba(56,189,248,0.65)]'
-            : 'border border-[var(--border-strong)] bg-[var(--input-bg)]'
+            ? {
+                background: 'var(--switch-active-bg)',
+                boxShadow: 'var(--switch-active-shadow)',
+              }
+            : undefined
+        }
+        className={`relative flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-all duration-200 ${
+          checked ? '' : 'border border-[var(--border-strong)] bg-[var(--input-bg)]'
         }`}
       >
         <motion.span

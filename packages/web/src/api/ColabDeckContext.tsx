@@ -18,7 +18,9 @@ export {
   relaunchPreemptedRuntime,
   setCapyStatus,
   setCodexStatus,
+  setDarkTerminalOnLight,
   setPendingDriveAuth,
+  setPreviewTheme,
   setSelectedRuntimeId,
   setTheme,
   toggleTheme,
@@ -26,7 +28,9 @@ export {
   useActiveAccount,
   useCapyStatus,
   useCodexStatus,
+  useDarkTerminalOnLight,
   useDriveCredentials,
+  useEffectiveTheme,
   useLedgerSummary,
   usePendingDriveAuth,
   usePreemptedNotice,
@@ -54,7 +58,12 @@ export {
  */
 export const ColabDeckProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   useEffect(() => {
-    applyDocumentTheme(workbenchStore.getState().theme, true);
+    const state = workbenchStore.getState();
+    applyDocumentTheme(state.theme, {
+      persist: false,
+      notifyDesktop: true,
+      darkTerminalOnLight: state.darkTerminalOnLight,
+    });
     void refreshAll().catch(() => undefined);
   }, []);
 

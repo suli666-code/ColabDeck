@@ -7,7 +7,7 @@ import {
   ChevronDown,
   HardDrive,
   Loader2,
-  Moon,
+  Palette,
   PanelBottom,
   PanelLeft,
   Plus,
@@ -15,7 +15,6 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
-  Sun,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -29,7 +28,6 @@ import {
   refreshCcu,
   relaunchPreemptedRuntime,
   setSelectedRuntimeId,
-  toggleTheme,
   useAccounts,
   useActiveAccount,
   usePreemptedNotice,
@@ -40,8 +38,10 @@ import {
   useTheme,
   useWsConnected,
 } from '../store/workbenchStore';
+import { getThemeDefinition } from '../themes/themeCatalog';
 import { GlassPopover } from '../ui/GlassPopover';
 import { handleLiquidPointerMove } from '../ui/liquidSheen';
+import { ThemePickerPopover } from './ThemePickerPopover';
 import { balanceStatus, formatBalance } from './ccu';
 
 const QUICK_SPECS: Array<{ acc: AcceleratorModel; desc: string }> = [
@@ -142,10 +142,13 @@ export const TopToolbar: React.FC<{
   const relaunchingPreempted = useRelaunchingPreempted();
   const wsConnected = useWsConnected();
   const theme = useTheme();
+  const currentThemeMeta = getThemeDefinition(theme);
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [launchMenuOpen, setLaunchMenuOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const launchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const themeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const isElectron = useMemo(
     () => typeof navigator !== 'undefined' && navigator.userAgent.includes('Electron/'),
@@ -345,7 +348,10 @@ export const TopToolbar: React.FC<{
               ref={launchBtnRef}
               type="button"
               disabled={busyKey?.startsWith('connect-')}
-              onClick={() => setLaunchMenuOpen((v) => !v)}
+              onClick={() => {
+                setThemeMenuOpen(false);
+                setLaunchMenuOpen((v) => !v);
+              }}
               onPointerMove={handleLiquidPointerMove}
               className="glass-btn liquid-sheen inline-flex h-[38px] items-center gap-1.5 rounded-full px-3.5 text-[14px] font-semibold"
             >
@@ -412,26 +418,30 @@ export const TopToolbar: React.FC<{
           <RefreshCw className={`h-[18px] w-[18px] ${busyKey === 'refresh' ? 'animate-spin' : ''}`} />
         </button>
 
-        <button
-          type="button"
-          onClick={toggleTheme}
-          title={theme === 'dark' ? '切换浅色冰晶主题' : '切换深色液态玻璃主题'}
-          className="glass-btn flex h-[38px] w-[38px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
-        >
-          <motion.span
-            key={theme}
-            initial={{ rotate: -45, opacity: 0.4, scale: 0.8 }}
-            animate={{ rotate: 0, opacity: 1, scale: 1 }}
-            transition={{ type: 'spring', stiffness: 420, damping: 24 }}
-            className="block"
+        <div className="relative">
+          <button
+            ref={themeBtnRef}
+            type="button"
+            onClick={() => {
+              setLaunchMenuOpen(false);
+              setThemeMenuOpen((v) => !v);
+            }}
+            title={`切换外观主题（当前：${currentThemeMeta.name}）`}
+            className={`flex h-[38px] w-[38px] items-center justify-center transition ${
+              themeMenuOpen
+                ? 'glass-control-radius border border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] text-[var(--accent-primary)] shadow-[var(--glass-highlight-sm)]'
+                : 'glass-btn text-[var(--text-secondary)] hover:text-[var(--accent-primary)]'
+            }`}
           >
-            {theme === 'dark' ? (
-              <Sun className="h-[18px] w-[18px]" />
-            ) : (
-              <Moon className="h-[18px] w-[18px]" />
-            )}
-          </motion.span>
-        </button>
+            <Palette className="h-[18px] w-[18px]" />
+          </button>
+
+          <ThemePickerPopover
+            open={themeMenuOpen}
+            onClose={() => setThemeMenuOpen(false)}
+            anchorRef={themeBtnRef}
+          />
+        </div>
 
         <div className="mx-0.5 h-5 w-px bg-[var(--divider)]" />
 
@@ -439,7 +449,7 @@ export const TopToolbar: React.FC<{
           type="button"
           title="显示/隐藏监控岛"
           onClick={onToggleSidebar}
-          className={`flex h-[38px] w-[38px] items-center justify-center rounded-full transition ${
+          className={`glass-control-radius flex h-[38px] w-[38px] items-center justify-center transition ${
             showSidebar
               ? 'border border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] text-[var(--accent-primary)] shadow-[var(--glass-highlight-sm)]'
               : 'glass-btn text-[var(--text-muted)]'
@@ -452,7 +462,7 @@ export const TopToolbar: React.FC<{
           type="button"
           title="显示/隐藏文件管理坞"
           onClick={onToggleFiles}
-          className={`flex h-[38px] w-[38px] items-center justify-center rounded-full transition ${
+          className={`glass-control-radius flex h-[38px] w-[38px] items-center justify-center transition ${
             showFiles
               ? 'border border-[var(--glass-active-pill-border)] bg-[var(--glass-active-pill)] text-[var(--accent-primary)] shadow-[var(--glass-highlight-sm)]'
               : 'glass-btn text-[var(--text-muted)]'

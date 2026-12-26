@@ -1,10 +1,10 @@
-import { UpdateSettingsSchema } from '@colab-deck/shared';
+import { THEME_IDS, UpdateSettingsSchema } from '@colab-deck/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppContext } from '../context.js';
 
 const DesktopThemeSchema = z.object({
-  theme: z.enum(['dark', 'light']),
+  theme: z.enum(THEME_IDS),
 });
 
 export function registerSettingsRoutes(fastify: FastifyInstance, ctx: AppContext): void {
