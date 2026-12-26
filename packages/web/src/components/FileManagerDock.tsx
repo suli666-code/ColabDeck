@@ -5,7 +5,6 @@ import { pushToast, useSelectedRuntime } from '../store/workbenchStore';
 import { FileOverlays } from './files/FileOverlays';
 import { FileTable } from './files/FileTable';
 import { FileToolbar } from './files/FileToolbar';
-import { SeasonalDockSnow } from './files/SeasonalDockSnow';
 import { TransferQueueDrawer } from './files/TransferQueueDrawer';
 import { extractDroppedItems, type UploadItem } from './files/file-utils';
 import { useDirectoryBrowser } from './files/useDirectoryBrowser';
@@ -82,15 +81,13 @@ export const FileManagerDock: React.FC<{
   };
 
   return (
-    <div className="relative h-full w-full">
-      <SeasonalDockSnow />
-      <section
-        onDragEnter={handleDragEnter}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={(e) => void handleDrop(e)}
-        className="glass-island relative flex h-full w-full flex-col overflow-hidden rounded-[24px]"
-      >
+    <section
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={(e) => void handleDrop(e)}
+      className="glass-island relative flex h-full w-full flex-col overflow-hidden rounded-[24px]"
+    >
       {/* Hidden File & Folder Pickers */}
       <input
         ref={fileInputRef}
@@ -247,7 +244,6 @@ export const FileManagerDock: React.FC<{
         preview={browser.preview}
         onClosePreview={() => browser.setPreview(null)}
       />
-      </section>
-    </div>
+    </section>
   );
 };

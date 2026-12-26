@@ -113,7 +113,7 @@ const Workbench: React.FC = () => {
                   }`}
                 />
               </div>
-              <div style={{ height: filesHeight }} className="relative w-full shrink-0">
+              <div style={{ height: filesHeight }} className="w-full shrink-0 overflow-hidden">
                 <FileManagerDock onOpenDriveSetup={openDriveSetup} />
               </div>
             </>
