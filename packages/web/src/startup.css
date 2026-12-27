@@ -1,0 +1,22 @@
+#startup {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  overflow: hidden;
+  user-select: none;
+  background: var(--bg-canvas, #070b16);
+}
+
+#startup video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+/* Keep the mark and wordmark in frame on unusually wide or narrow screens. */
+@media (min-aspect-ratio: 4/1), (max-aspect-ratio: 2/5) {
+  #startup video {
+    object-fit: contain;
+  }
+}

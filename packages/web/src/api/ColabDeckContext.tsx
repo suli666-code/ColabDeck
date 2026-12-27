@@ -1,5 +1,6 @@
 import type { ServerEvent } from '@colab-deck/shared';
 import React, { useEffect } from 'react';
+import { finishStartupWhenReady } from '../startup';
 import {
   applyDocumentTheme,
   handleServerEvent,
@@ -64,7 +65,7 @@ export const ColabDeckProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       notifyDesktop: true,
       darkTerminalOnLight: state.darkTerminalOnLight,
     });
-    void refreshAll().catch(() => undefined);
+    return finishStartupWhenReady(refreshAll().catch(() => undefined), state.theme);
   }, []);
 
   useEffect(() => {

@@ -4,10 +4,14 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="stylesheet" href="/src/startup.css" />
     <title>ColabDeck · Google Colab GPU &amp; Compute Console</title>
   </head>
   <body class="antialiased selection:bg-sky-400/30 selection:text-white">
-    <div id="root"></div>
+    <div id="startup" role="status" aria-label="正在启动 ColabDeck">
+      <video muted playsinline disablepictureinpicture aria-hidden="true"></video>
+    </div>
+    <div id="root" inert></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
