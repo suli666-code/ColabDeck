@@ -50,29 +50,17 @@ export function useStoreSelector<T extends object, S>(
   selector: (state: T) => S,
   equalityFn: (a: S, b: S) => boolean = Object.is,
 ): S {
-  const selectorRef = useRef(selector);
-  const equalityRef = useRef(equalityFn);
-  selectorRef.current = selector;
-  equalityRef.current = equalityFn;
-
-  const cacheRef = useRef<{ hasValue: boolean; value: S; stateRef: T | null }>({
-    hasValue: false,
-    value: undefined as S,
-    stateRef: null,
-  });
+  const cacheRef = useRef<{ state: T; selector: typeof selector; value: S } | null>(null);
 
   const getSnapshot = (): S => {
-    const currentState = store.getState();
-    if (cacheRef.current.hasValue && Object.is(cacheRef.current.stateRef, currentState)) {
-      return cacheRef.current.value;
-    }
-    const next = selectorRef.current(currentState);
-    if (cacheRef.current.hasValue && equalityRef.current(cacheRef.current.value, next)) {
-      cacheRef.current.stateRef = currentState;
-      return cacheRef.current.value;
-    }
-    cacheRef.current = { hasValue: true, value: next, stateRef: currentState };
-    return next;
+    const state = store.getState();
+    const cached = cacheRef.current;
+    // A selector can capture a different runtime even when the store is unchanged.
+    if (cached?.state === state && cached.selector === selector) return cached.value;
+    const next = selector(state);
+    const value = cached && equalityFn(cached.value, next) ? cached.value : next;
+    cacheRef.current = { state, selector, value };
+    return value;
   };
 
   return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);

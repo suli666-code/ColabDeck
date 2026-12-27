@@ -24,11 +24,15 @@ async function fixture() {
   const db = {
     listManagedRuntimeRows: () => [], saveManagedRuntime: vi.fn(),
     updateRuntimeProxyToken: vi.fn(), deleteManagedRuntime: vi.fn(),
+    getRuntimeProxyToken: vi.fn().mockReturnValue(record.proxyToken),
   };
   const adapter = {
     assignRuntime: vi.fn().mockResolvedValue(record),
     listRuntimes: vi.fn().mockResolvedValue([]),
     refreshRuntimeConnection: vi.fn().mockResolvedValue(record),
+    deleteRuntime: vi.fn().mockResolvedValue(undefined),
+    onRuntimeTokenRefreshed: vi.fn().mockResolvedValue(undefined),
+    killProcess: vi.fn().mockResolvedValue(undefined),
     onRuntimeDisconnected: vi.fn().mockResolvedValue(undefined),
     getTelemetry: vi.fn(),
   };
@@ -46,7 +50,10 @@ async function fixture() {
     accelerator: 'T4', variant: 'GPU', highMem: false, fallbackAccelerators: [],
     retryOnUnavailable: false, maxRetryAttempts: 1, retryIntervalSec: 10,
   });
-  return { service, adapter, db, ledger, eventBus, record, connect };
+  const telemetry = new TelemetryService({
+    db: db as never, getAdapter: () => adapter as never, runtimeService: service, eventBus,
+  });
+  return { service, adapter, db, ledger, eventBus, record, connect, telemetry };
 }
 
 describe('runtime disappearance confirmation', () => {
@@ -120,6 +127,75 @@ describe('runtime disappearance confirmation', () => {
     expect(f.service.getRuntime('rt-test')).not.toBeNull();
   });
 
+  it.each(['managed', 'external'])('does not rediscover a released %s runtime from an older listing', async (kind) => {
+    const f = await fixture();
+    if (kind === 'managed') await f.connect();
+    else {
+      f.adapter.listRuntimes.mockResolvedValueOnce([f.record]);
+      await f.service.reconcileRuntimes();
+    }
+    const ready = vi.fn();
+    f.service.setLifecycleHooks({ onRuntimeReady: ready });
+    f.service.setBackgroundEnabled(true);
+    const listing = Promise.withResolvers<typeof f.record[]>();
+    f.adapter.listRuntimes.mockReturnValueOnce(listing.promise);
+    const pending = f.service.reconcileRuntimes();
+    await f.service.disconnectRuntime(f.record.id);
+    listing.resolve([f.record]);
+    expect(await pending).toEqual([]);
+    expect(ready).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ignores a token refresh that finishes while releasing the runtime', async () => {
+    const f = await fixture();
+    await f.connect();
+    const refresh = Promise.withResolvers<typeof f.record>();
+    const removal = Promise.withResolvers<void>();
+    f.adapter.refreshRuntimeConnection.mockReturnValueOnce(refresh.promise);
+    f.adapter.deleteRuntime.mockReturnValueOnce(removal.promise);
+    const pending = f.service.refreshRuntimeConnection(f.record.id);
+    const disconnect = f.service.disconnectRuntime(f.record.id);
+    refresh.resolve(f.record);
+    await expect(pending).rejects.toMatchObject({ code: 'RUNTIME_NOT_FOUND' });
+    expect(f.service.getRuntime(f.record.id)?.status).toBe('releasing');
+    expect(f.db.updateRuntimeProxyToken).not.toHaveBeenCalled();
+    expect(f.adapter.onRuntimeTokenRefreshed).not.toHaveBeenCalled();
+    removal.resolve();
+    await disconnect;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('shares concurrent refreshes and does not reconnect terminals after disconnect during a hook', async () => {
+    const f = await fixture();
+    await f.connect();
+    const hook = Promise.withResolvers<void>();
+    const reconnect = vi.fn();
+    f.service.setLifecycleHooks({ onTokenRefreshed: reconnect });
+    f.adapter.onRuntimeTokenRefreshed.mockReturnValue(hook.promise);
+    const first = f.service.refreshRuntimeConnection(f.record.id);
+    const second = f.service.refreshRuntimeConnection(f.record.id);
+    await Promise.resolve();
+    expect(f.adapter.onRuntimeTokenRefreshed).toHaveBeenCalledTimes(1);
+    await f.service.disconnectRuntime(f.record.id);
+    hook.resolve();
+    for (const result of await Promise.allSettled([first, second])) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { code: 'RUNTIME_NOT_FOUND' } });
+    }
+    expect(reconnect).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('resumes scheduled token refresh when a release fails', async () => {
+    const f = await fixture();
+    await f.connect();
+    f.adapter.deleteRuntime.mockRejectedValueOnce(new Error('network unavailable'));
+    await expect(f.service.disconnectRuntime(f.record.id)).rejects.toThrow('network unavailable');
+    expect(f.service.getRuntime(f.record.id)?.status).toBe('connected');
+    await vi.advanceTimersByTimeAsync(55 * 60_000);
+    expect(f.adapter.refreshRuntimeConnection).toHaveBeenCalledTimes(1);
+  });
+
   it('drops telemetry that completes after the runtime has been removed', async () => {
     const f = await fixture();
     await f.connect();
@@ -136,6 +212,38 @@ describe('runtime disappearance confirmation', () => {
     await request;
     expect(touchKeepAlive).not.toHaveBeenCalled();
     expect(telemetry.getHistory('rt-test')).toEqual([]);
+  });
+
+  it('shares concurrent telemetry requests without letting a slow baseline overwrite a deep sample', async () => {
+    const { connect, adapter, telemetry, record } = await fixture();
+    await connect();
+    const slow = Promise.withResolvers<unknown>();
+    const deep = { runtimeId: record.id, source: 'deep', processes: [{ pid: 42 }] };
+    adapter.getTelemetry.mockReturnValueOnce(slow.promise).mockResolvedValue(deep);
+    const older = telemetry.fetchNow(record.id, 'baseline');
+    await Promise.all([
+      telemetry.fetchNow(record.id, 'deep'),
+      telemetry.fetchNow(record.id, 'baseline'),
+      telemetry.fetchNow(record.id, 'deep'),
+    ]);
+    slow.resolve({ runtimeId: record.id, source: 'baseline', processes: [] });
+    await older;
+    expect(adapter.getTelemetry).toHaveBeenCalledTimes(2);
+    expect(telemetry.getHistory(record.id)).toEqual([deep]);
+  });
+
+  it('takes a new snapshot after killing a process even with a deep poll pending', async () => {
+    const { connect, adapter, telemetry, record } = await fixture();
+    await connect();
+    const slow = Promise.withResolvers<unknown>();
+    const after = { runtimeId: record.id, source: 'deep', processes: [] };
+    adapter.getTelemetry.mockReturnValueOnce(slow.promise).mockResolvedValue(after);
+    const older = telemetry.fetchNow(record.id);
+    const result = await telemetry.killProcess(record.id, 42, 'SIGTERM');
+    slow.resolve({ ...after, processes: [{ pid: 42 }] });
+    await older;
+    expect(result).toEqual(after);
+    expect(telemetry.getLatest(record.id)).toEqual(after);
   });
 
   it('rechecks the control plane after a proxy 404 without cleaning up a healthy runtime', async () => {

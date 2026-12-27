@@ -249,13 +249,15 @@ export const api = {
       signal: params.signal,
     });
   },
-  previewFile: (params: { channel: DriveChannel; runtimeId: string; path: string }) => {
+  previewFile: (params: { channel: DriveChannel; runtimeId: string; path: string; signal?: AbortSignal }) => {
     const qs = new URLSearchParams({
       channel: params.channel,
       runtimeId: params.runtimeId,
       path: params.path,
     });
-    return request<FilePreviewResponse>(`/api/drive/preview?${qs.toString()}`);
+    return request<FilePreviewResponse>(`/api/drive/preview?${qs.toString()}`, {
+      signal: params.signal,
+    });
   },
   getDownloadUrl: (params: { channel: DriveChannel; runtimeId: string; path: string }) => {
     const qs = new URLSearchParams({

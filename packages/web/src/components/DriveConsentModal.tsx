@@ -9,8 +9,8 @@ import {
 import React, { useState } from 'react';
 import { api } from '../api/client';
 import {
+  clearPendingDriveAuth,
   pushToast,
-  setPendingDriveAuth,
   usePendingDriveAuth,
   useRuntimes,
 } from '../store/workbenchStore';
@@ -32,7 +32,7 @@ export const DriveConsentModal: React.FC<{
     setBusy(true);
     try {
       await api.continueDriveAuth(pendingDriveAuth.runtimeId);
-      setPendingDriveAuth(null);
+      clearPendingDriveAuth(pendingDriveAuth.runtimeId, pendingDriveAuth.consentUrl);
       pushToast('success', 'Google Drive 已成功挂载到 /content/drive');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : '继续挂载失败');
@@ -46,10 +46,10 @@ export const DriveConsentModal: React.FC<{
     setBusy(true);
     try {
       await api.cancelDriveAuth(pendingDriveAuth.runtimeId);
-      setPendingDriveAuth(null);
-    } catch {
-      setPendingDriveAuth(null);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : '取消挂载失败');
     } finally {
+      clearPendingDriveAuth(pendingDriveAuth.runtimeId, pendingDriveAuth.consentUrl);
       setBusy(false);
     }
   };
@@ -77,7 +77,7 @@ export const DriveConsentModal: React.FC<{
                 Google Drive 临时挂载授权
               </h3>
               <p className="text-[13px] text-[var(--text-muted)]">
-                官方运行时要求完成一次访问同意 (dfs_ephemeral)
+                {targetRuntime ? `${targetRuntime.accountEmail} · ${targetRuntime.label}` : pendingDriveAuth.runtimeId}
               </p>
             </div>
           </div>

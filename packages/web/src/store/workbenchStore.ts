@@ -47,7 +47,7 @@ export interface WorkbenchState {
   ledgerSummary: LedgerSummary | null;
   settings: AppSettings | null;
   queueProgress: { requestId: string; accountId: string; state: RuntimeQueueState } | null;
-  pendingDriveAuth: PendingDriveAuth | null;
+  pendingDriveAuths: PendingDriveAuth[];
   preemptedNotice: PreemptedRuntimeNotice | null;
   relaunchingPreempted: boolean;
   toasts: ToastMessage[];
@@ -137,7 +137,7 @@ export const workbenchStore = createStore<WorkbenchState>({
   ledgerSummary: null,
   settings: null,
   queueProgress: null,
-  pendingDriveAuth: null,
+  pendingDriveAuths: [],
   preemptedNotice: null,
   relaunchingPreempted: false,
   toasts: [],
@@ -203,8 +203,45 @@ export function setSelectedRuntimeId(id: string | null): void {
   workbenchStore.setState({ selectedRuntimeId: id });
 }
 
-export function setPendingDriveAuth(val: PendingDriveAuth | null): void {
-  workbenchStore.setState({ pendingDriveAuth: val });
+export function setPendingDriveAuth(val: PendingDriveAuth): void {
+  workbenchStore.setState(({ pendingDriveAuths, runtimes }) => {
+    const runtime = runtimes.find((rt) => rt.id === val.runtimeId);
+    if (runtime?.status !== 'connected' || runtime.driveMounted) return {};
+    const next = [...pendingDriveAuths];
+    const index = next.findIndex((item) => item.runtimeId === val.runtimeId);
+    if (index < 0) next.push(val);
+    else next[index] = val;
+    return { pendingDriveAuths: next };
+  });
+}
+
+export function clearPendingDriveAuth(runtimeId: string, consentUrl?: string): void {
+  workbenchStore.setState(({ pendingDriveAuths }) => ({
+    pendingDriveAuths: pendingDriveAuths.filter(
+      (item) => item.runtimeId !== runtimeId || (consentUrl !== undefined && item.consentUrl !== consentUrl),
+    ),
+  }));
+}
+
+export function mergeRuntimeTelemetry(runtimeId: string, samples: TelemetrySnapshot[]): void {
+  workbenchStore.setState((prev) => {
+    if (!prev.runtimes.some((rt) => rt.id === runtimeId && rt.status === 'connected')) return prev;
+    const current = prev.telemetryByRuntime[runtimeId] ?? EMPTY_TELEMETRY;
+    const incoming = samples.filter((sample) => sample.runtimeId === runtimeId);
+    if (!incoming.length) return prev;
+    const last = current.at(-1);
+    let history: TelemetrySnapshot[];
+    if (incoming.length === 1 && (!last || incoming[0].timestamp > last.timestamp)) {
+      history = [...current.slice(-59), incoming[0]];
+    } else {
+      // HTTP history can arrive after a newer WebSocket tick.
+      const byTime = new Map([...current, ...incoming].map((sample) => [sample.timestamp, sample]));
+      history = Array.from(byTime.values())
+        .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+        .slice(-60);
+    }
+    return { telemetryByRuntime: { ...prev.telemetryByRuntime, [runtimeId]: history } };
+  });
 }
 
 export function setCodexStatus(status: CodexIntegrationStatus | null): void {
@@ -274,37 +311,52 @@ export async function refreshCcu(notify = true): Promise<void> {
   }
 }
 
+function applyRuntimeList(prev: WorkbenchState, runtimes: RuntimeInstance[]) {
+  const selected = runtimes.find((rt) => rt.id === prev.selectedRuntimeId)
+    ?? runtimes.find((rt) => rt.ownership === 'managed')
+    ?? runtimes[0];
+  const connected = new Map(runtimes.filter((rt) => rt.status === 'connected').map((rt) => [rt.id, rt]));
+  return {
+    runtimes,
+    selectedRuntimeId: selected?.id ?? null,
+    telemetryByRuntime: Object.fromEntries(
+      Object.entries(prev.telemetryByRuntime).filter(([id]) => connected.has(id)),
+    ),
+    pendingDriveAuths: prev.pendingDriveAuths.filter(
+      (auth) => connected.get(auth.runtimeId)?.driveMounted === false,
+    ),
+  };
+}
+
+let refreshSequence = 0;
+
 export async function refreshAll(): Promise<void> {
+  const sequence = ++refreshSequence;
+  const start = workbenchStore.getState();
   const [accts, rts, sum, cfg, tr, codex, capy, driveCreds] = await Promise.all([
     api.listAccounts(),
     api.listRuntimes(),
     api.getLedgerSummary(),
     api.getSettings(),
-    api.listTransfers().catch(() => ({ transfers: [] as TransferTask[] })),
+    api.listTransfers().catch(() => null),
     api.getCodexStatus().catch(() => null),
     api.getCapyStatus().catch(() => null),
     api.listDriveCredentials().catch(() => null),
   ]);
 
-  workbenchStore.setState((prev) => {
-    const nextRuntimes = rts.runtimes;
-    const keepSelected =
-      prev.selectedRuntimeId && nextRuntimes.some((r) => r.id === prev.selectedRuntimeId);
-    const managed = nextRuntimes.filter((r) => r.ownership === 'managed');
-    return {
-      accounts: accts.accounts,
-      runtimes: nextRuntimes,
-      selectedRuntimeId: keepSelected
-        ? prev.selectedRuntimeId
-        : (managed[0]?.id ?? nextRuntimes[0]?.id ?? null),
-      ledgerSummary: sum.summary,
-      settings: cfg.settings,
-      transfers: tr.transfers,
-      ...(codex ? { codexStatus: codex.status } : {}),
-      ...(capy ? { capyStatus: capy.status } : {}),
-      ...(driveCreds ? { driveCredentials: driveCreds.credentials } : {}),
-    };
-  });
+  if (sequence !== refreshSequence) return;
+  // Keep slices already updated by live events during the parallel requests.
+  workbenchStore.setState((prev) => ({
+    ...(prev.accounts === start.accounts ? { accounts: accts.accounts } : {}),
+    ...(prev.runtimes === start.runtimes ? applyRuntimeList(prev, rts.runtimes) : {}),
+    ...(prev.ledgerSummary === start.ledgerSummary ? { ledgerSummary: sum.summary } : {}),
+    settings: cfg.settings,
+    ...(tr && prev.transfers === start.transfers ? { transfers: tr.transfers } : {}),
+    ...(codex && prev.codexStatus === start.codexStatus ? { codexStatus: codex.status } : {}),
+    ...(capy && prev.capyStatus === start.capyStatus ? { capyStatus: capy.status } : {}),
+    ...(driveCreds && prev.driveCredentials === start.driveCredentials
+      ? { driveCredentials: driveCreds.credentials } : {}),
+  }));
 }
 
 export function dismissPreemptedNotice(runtimeId?: string): void {
@@ -363,19 +415,10 @@ export function handleServerEvent(event: ServerEvent): void {
       workbenchStore.setState({ accounts: event.accounts });
       break;
     case 'runtimes.updated':
-      workbenchStore.setState((prev) => {
-        const nextRuntimes = event.runtimes;
-        const keepSelected =
-          prev.selectedRuntimeId && nextRuntimes.some((r) => r.id === prev.selectedRuntimeId);
-        const managed = nextRuntimes.filter((r) => r.ownership === 'managed');
-        return {
-          runtimes: nextRuntimes,
-          queueProgress: null,
-          selectedRuntimeId: keepSelected
-            ? prev.selectedRuntimeId
-            : (managed[0]?.id ?? nextRuntimes[0]?.id ?? null),
-        };
-      });
+      workbenchStore.setState((prev) => ({
+        ...applyRuntimeList(prev, event.runtimes),
+        queueProgress: null,
+      }));
       break;
     case 'runtime.queue_progress':
       workbenchStore.setState({
@@ -394,32 +437,17 @@ export function handleServerEvent(event: ServerEvent): void {
       );
       break;
     case 'telemetry.tick':
-      workbenchStore.setState((prev) => {
-        const list = prev.telemetryByRuntime[event.snapshot.runtimeId] ?? [];
-        return {
-          telemetryByRuntime: {
-            ...prev.telemetryByRuntime,
-            [event.snapshot.runtimeId]: [...list.slice(-59), event.snapshot],
-          },
-        };
-      });
+      mergeRuntimeTelemetry(event.snapshot.runtimeId, [event.snapshot]);
       break;
     case 'drive.auth_required':
-      workbenchStore.setState({
-        pendingDriveAuth: {
-          runtimeId: event.runtimeId,
-          consentUrl: event.consentUrl,
-          fallbackFromRclone: event.fallbackFromRclone,
-          fallbackReason: event.fallbackReason,
-        },
-      });
+      setPendingDriveAuth(event);
       if (event.fallbackFromRclone && event.fallbackReason) {
         pushToast('warning', `Drive 自动挂载已降级：${event.fallbackReason}`);
       }
       break;
     case 'drive.mount_status':
+      if (event.status !== 'mounting') clearPendingDriveAuth(event.runtimeId);
       if (event.status === 'mounted') {
-        workbenchStore.setState({ pendingDriveAuth: null });
         const timingParts: string[] = [];
         if (typeof event.timings?.kernelMs === 'number') {
           timingParts.push(`内核 ${(event.timings.kernelMs / 1000).toFixed(1)}s`);
@@ -448,7 +476,6 @@ export function handleServerEvent(event: ServerEvent): void {
             : 'Google Drive 与 /content/workspace 工作区已就绪',
         );
       } else if (event.status === 'cancelled') {
-        workbenchStore.setState({ pendingDriveAuth: null });
         pushToast('info', '已取消 Google Drive 挂载授权');
       } else if (event.status === 'error') {
         pushToast('error', `Drive 挂载失败: ${event.message || '未知错误'}`);
@@ -577,7 +604,7 @@ export function useQueueProgress() {
 }
 
 export function usePendingDriveAuth(): PendingDriveAuth | null {
-  return useStoreSelector(workbenchStore, (s) => s.pendingDriveAuth);
+  return useStoreSelector(workbenchStore, (s) => s.pendingDriveAuths[0] ?? null);
 }
 
 export function usePreemptedNotice(): PreemptedRuntimeNotice | null {

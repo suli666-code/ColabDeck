@@ -1,17 +1,10 @@
-import type {
-  AcceleratorModel,
-  PreemptedRuntimeNotice,
-  RuntimeShape,
-  RuntimeVariant,
-} from '@colab-deck/shared';
-import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
-import { Terminal } from '@xterm/xterm';
+import type { PreemptedRuntimeNotice, RuntimeInstance } from '@colab-deck/shared';
 import { Loader2, Plus, RotateCcw, Terminal as TerminalIcon, X } from 'lucide-react';
 import { motion } from 'motion/react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   relaunchPreemptedRuntime,
+  setSelectedRuntimeId,
   useAccounts,
   useDarkTerminalOnLight,
   useEffectiveTheme,
@@ -19,271 +12,27 @@ import {
   useRelaunchingPreempted,
   useRuntimes,
   useSelectedRuntime,
-  type ThemeMode,
 } from '../store/workbenchStore';
-import { getTerminalTheme } from '../themes/terminalThemes';
+import type { TermTab } from './TerminalPane';
 
-interface TermTab {
-  id: string;
-  title: string;
-  sessionId: string;
-  isPrimary: boolean;
-  runtimeId: string;
-  accountId: string;
-  accountEmail: string;
-  label: string;
-  variant: RuntimeVariant;
-  accelerator: AcceleratorModel;
-  shape: RuntimeShape;
+const TerminalPane = lazy(() => import('./TerminalPane'));
+
+function makeTab(runtime: RuntimeInstance, num: number): TermTab {
+  const key = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  return {
+    id: `term-${key}`,
+    title: `${runtime.accelerator} #${num}`,
+    sessionId: num === 1 ? 'main' : `tab-${key}`,
+    isPrimary: num === 1,
+    runtimeId: runtime.id,
+    accountId: runtime.accountId,
+    accountEmail: runtime.accountEmail,
+    label: runtime.label,
+    variant: runtime.variant,
+    accelerator: runtime.accelerator,
+    shape: runtime.shape,
+  };
 }
-
-const DA1_RESPONSE_RE = /\x1b\[\?[\d;]*c/g;
-const DA2_RESPONSE_RE = /\x1b\[>[\d;]*c/g;
-const DA3_RESPONSE_RE = /\x1bP!\|[0-9a-fA-F]*\x1b\\/g;
-const XTVERSION_RESPONSE_RE = /\x1bP>\|[^\x1b]*\x1b\\/g;
-const DECRPM_RESPONSE_RE = /\x1b\[\??\d+;\d+\$y/g;
-const OSC_COLOR_RESPONSE_RE = /\x1b\](?:4;\d+|1[012]);rgb:[^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const DSR_CPR_RESPONSE_RE = /\x1b\[(?:0n|\d+;\d+R)/g;
-
-function stripTerminalAutoResponses(
-  raw: string,
-  opts?: { includeCursorReports?: boolean },
-): string {
-  if (!raw) return raw;
-  let out = raw
-    .replace(DA1_RESPONSE_RE, '')
-    .replace(DA2_RESPONSE_RE, '')
-    .replace(DA3_RESPONSE_RE, '')
-    .replace(XTVERSION_RESPONSE_RE, '')
-    .replace(DECRPM_RESPONSE_RE, '')
-    .replace(OSC_COLOR_RESPONSE_RE, '');
-  if (opts?.includeCursorReports) {
-    out = out.replace(DSR_CPR_RESPONSE_RE, '');
-  }
-  return out;
-}
-
-const RESIZE_DEBOUNCE_MS = 80;
-
-const TerminalPane: React.FC<{
-  tab: TermTab;
-  active: boolean;
-  theme: ThemeMode;
-  darkTerminalOnLight: boolean;
-  runtimeLive: boolean;
-  closingTabIdsRef: React.MutableRefObject<Set<string>>;
-}> = ({ tab, active, theme, darkTerminalOnLight, runtimeLive, closingTabIdsRef }) => {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const termRef = useRef<Terminal | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
-  const replayPendingRef = useRef(0);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
-  const runtimeLiveRef = useRef(runtimeLive);
-  const themeRef = useRef(theme);
-  const darkTerminalRef = useRef(darkTerminalOnLight);
-  runtimeLiveRef.current = runtimeLive;
-  themeRef.current = theme;
-  darkTerminalRef.current = darkTerminalOnLight;
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-
-    const term = new Terminal({
-      cursorBlink: true,
-      scrollback: 10000,
-      fontSize: 15.5,
-      lineHeight: 1.38,
-      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Consolas, monospace',
-      theme: getTerminalTheme(themeRef.current, darkTerminalRef.current),
-    });
-    const fitAddon = new FitAddon();
-    const linksAddon = new WebLinksAddon();
-    term.loadAddon(fitAddon);
-    term.loadAddon(linksAddon);
-    term.open(el);
-    if (el.clientWidth > 0 && el.clientHeight > 0) {
-      fitAddon.fit();
-    }
-    termRef.current = term;
-    fitRef.current = fitAddon;
-    replayPendingRef.current = 0;
-
-    let disposed = false;
-    let resizeTimer: number | null = null;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const qs = tab.isPrimary ? '' : `?sessionId=${encodeURIComponent(tab.sessionId)}`;
-    const wsUrl = `${proto}//${window.location.host}/ws/terminal/${encodeURIComponent(tab.runtimeId)}${qs}`;
-
-    const sendResizeIfChanged = (ws: WebSocket | null) => {
-      if (el.clientWidth > 0 && el.clientHeight > 0) {
-        fitAddon.fit();
-      }
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      if (term.cols <= 0 || term.rows <= 0) return;
-      const last = lastSentSizeRef.current;
-      if (!last || last.cols !== term.cols || last.rows !== term.rows) {
-        lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
-        ws.send(JSON.stringify({ cols: term.cols, rows: term.rows }));
-      }
-    };
-
-    const scheduleResize = () => {
-      if (resizeTimer !== null) {
-        window.clearTimeout(resizeTimer);
-      }
-      resizeTimer = window.setTimeout(() => {
-        resizeTimer = null;
-        try {
-          if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
-          sendResizeIfChanged(wsRef.current);
-        } catch {
-          // Ignore when hidden
-        }
-      }, RESIZE_DEBOUNCE_MS);
-    };
-
-    const connectSocket = (attempt = 0) => {
-      if (disposed) return;
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        lastSentSizeRef.current = null;
-        sendResizeIfChanged(ws);
-      };
-
-      ws.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(String(ev.data)) as { data?: string; replay?: boolean };
-          if (typeof parsed.data === 'string') {
-            if (parsed.replay) {
-              replayPendingRef.current += 1;
-              term.write(parsed.data, () => {
-                replayPendingRef.current = Math.max(0, replayPendingRef.current - 1);
-              });
-            } else {
-              term.write(parsed.data);
-            }
-            return;
-          }
-        } catch {
-          // Fallback to raw text
-        }
-        term.write(String(ev.data));
-      };
-
-      ws.onclose = () => {
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-        }
-        if (!disposed && runtimeLiveRef.current && attempt < 6) {
-          reconnectTimerRef.current = window.setTimeout(() => {
-            reconnectTimerRef.current = null;
-            connectSocket(attempt + 1);
-          }, 1200);
-        }
-      };
-    };
-
-    connectSocket(0);
-
-    const dataDisp = term.onData((data) => {
-      const filtered = stripTerminalAutoResponses(data, {
-        includeCursorReports: replayPendingRef.current > 0,
-      });
-      if (filtered.length > 0 && wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ data: filtered }));
-      }
-    });
-
-    const resizeObserver = new ResizeObserver(() => {
-      scheduleResize();
-    });
-    resizeObserver.observe(el);
-
-    return () => {
-      disposed = true;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-      resizeObserver.disconnect();
-      dataDisp.dispose();
-      const ws = wsRef.current;
-      wsRef.current = null;
-      if (ws) {
-        if (closingTabIdsRef.current.has(tab.id)) {
-          closingTabIdsRef.current.delete(tab.id);
-          try {
-            ws.close(4000, 'tab_closed');
-          } catch {
-            ws.close();
-          }
-        } else {
-          ws.close();
-        }
-      }
-      term.dispose();
-      termRef.current = null;
-      fitRef.current = null;
-      lastSentSizeRef.current = null;
-    };
-  }, [tab.runtimeId, tab.sessionId]);
-
-  useEffect(() => {
-    if (!runtimeLive && reconnectTimerRef.current !== null) {
-      window.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-  }, [runtimeLive]);
-
-  useEffect(() => {
-    if (termRef.current) {
-      termRef.current.options.theme = getTerminalTheme(theme, darkTerminalOnLight);
-    }
-  }, [theme, darkTerminalOnLight]);
-
-  useEffect(() => {
-    if (active) {
-      const timer = window.setTimeout(() => {
-        const el = containerRef.current;
-        if (el && el.clientWidth > 0 && el.clientHeight > 0) {
-          fitRef.current?.fit();
-          const term = termRef.current;
-          const ws = wsRef.current;
-          if (
-            term &&
-            ws?.readyState === WebSocket.OPEN &&
-            term.cols > 0 &&
-            term.rows > 0 &&
-            (!lastSentSizeRef.current ||
-              lastSentSizeRef.current.cols !== term.cols ||
-              lastSentSizeRef.current.rows !== term.rows)
-          ) {
-            lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
-            ws.send(JSON.stringify({ cols: term.cols, rows: term.rows }));
-          }
-        }
-        termRef.current?.focus();
-      }, 60);
-      return () => window.clearTimeout(timer);
-    }
-  }, [active]);
-
-  return (
-    <div
-      className={`h-full w-full bg-[var(--terminal-bg)] px-3.5 py-2.5 transition-colors duration-200 ${
-        active ? 'block' : 'hidden'
-      }`}
-    >
-      <div ref={containerRef} className="h-full w-full overflow-hidden" />
-    </div>
-  );
-};
 
 export const TerminalWorkspace: React.FC = () => {
   const selectedRuntime = useSelectedRuntime();
@@ -304,111 +53,55 @@ export const TerminalWorkspace: React.FC = () => {
     [runtimes],
   );
 
-  useEffect(() => {
-    if (!selectedRuntime) return;
-    setTabs((prev) => {
-      const existing = prev.find((t) => t.runtimeId === selectedRuntime.id);
-      if (existing) {
-        setActiveTabId(existing.id);
-        return prev;
-      }
-      nextTabNumByRuntimeRef.current[selectedRuntime.id] = Math.max(
-        nextTabNumByRuntimeRef.current[selectedRuntime.id] ?? 2,
-        2,
-      );
-      const id = `term-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-      setActiveTabId(id);
-      return [
-        ...prev,
-        {
-          id,
-          title: `${selectedRuntime.accelerator} #1`,
-          sessionId: 'main',
-          isPrimary: true,
-          runtimeId: selectedRuntime.id,
-          accountId: selectedRuntime.accountId,
-          accountEmail: selectedRuntime.accountEmail,
-          label: selectedRuntime.label,
-          variant: selectedRuntime.variant,
-          accelerator: selectedRuntime.accelerator,
-          shape: selectedRuntime.shape,
-        },
-      ];
-    });
-  }, [selectedRuntime]);
+  const lastRuntimeIdRef = useRef<string | null>(null);
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
+  const activeTabIsLive = Boolean(activeTab && liveIds.has(activeTab.runtimeId));
 
-  const handleNewTab = () => {
-    if (!selectedRuntime) return;
-    const num = Math.max(2, nextTabNumByRuntimeRef.current[selectedRuntime.id] ?? 2);
-    nextTabNumByRuntimeRef.current[selectedRuntime.id] = num + 1;
-    const id = `term-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-    const sessionId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setTabs((prev) => [
-      ...prev,
-      {
-        id,
-        title: `${selectedRuntime.accelerator} #${num}`,
-        sessionId,
-        isPrimary: false,
-        runtimeId: selectedRuntime.id,
-        accountId: selectedRuntime.accountId,
-        accountEmail: selectedRuntime.accountEmail,
-        label: selectedRuntime.label,
-        variant: selectedRuntime.variant,
-        accelerator: selectedRuntime.accelerator,
-        shape: selectedRuntime.shape,
-      },
-    ]);
-    setActiveTabId(id);
+  // Only change tabs on a runtime switch. Token refreshes and Drive mounts
+  // also deliver new RuntimeInstance objects for the current selection.
+  useLayoutEffect(() => {
+    const id = selectedRuntime?.id ?? null;
+    if (lastRuntimeIdRef.current === id) return;
+    lastRuntimeIdRef.current = id;
+    if (!selectedRuntime || activeTab?.runtimeId === id) return;
+
+    const existing = tabs.find((tab) => tab.runtimeId === id);
+    if (existing) {
+      setActiveTabId(existing.id);
+    } else if (selectedRuntime.status === 'connected') {
+      const tab = makeTab(selectedRuntime, 1);
+      setTabs((prev) => [...prev, tab]);
+      setActiveTabId(tab.id);
+    }
+  }, [selectedRuntime, tabs, activeTab]);
+
+  const selectTab = (tab: TermTab) => {
+    setActiveTabId(tab.id);
+    if (liveIds.has(tab.runtimeId)) setSelectedRuntimeId(tab.runtimeId);
   };
 
-  const handleOpenPrimaryTab = () => {
-    if (!selectedRuntime) return;
-    const hasPrimary = tabs.some((t) => t.runtimeId === selectedRuntime.id && t.isPrimary);
-    if (hasPrimary) {
-      handleNewTab();
-      return;
-    }
-    nextTabNumByRuntimeRef.current[selectedRuntime.id] = Math.max(
-      nextTabNumByRuntimeRef.current[selectedRuntime.id] ?? 2,
-      2,
-    );
-    const id = `term-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-    setTabs((prev) => [
-      ...prev,
-      {
-        id,
-        title: `${selectedRuntime.accelerator} #1`,
-        sessionId: 'main',
-        isPrimary: true,
-        runtimeId: selectedRuntime.id,
-        accountId: selectedRuntime.accountId,
-        accountEmail: selectedRuntime.accountEmail,
-        label: selectedRuntime.label,
-        variant: selectedRuntime.variant,
-        accelerator: selectedRuntime.accelerator,
-        shape: selectedRuntime.shape,
-      },
-    ]);
-    setActiveTabId(id);
+  const handleNewTab = () => {
+    if (selectedRuntime?.status !== 'connected') return;
+    const hasPrimary = tabs.some((tab) => tab.runtimeId === selectedRuntime.id && tab.isPrimary);
+    const num = hasPrimary ? nextTabNumByRuntimeRef.current[selectedRuntime.id] ?? 2 : 1;
+    if (hasPrimary) nextTabNumByRuntimeRef.current[selectedRuntime.id] = num + 1;
+    const tab = makeTab(selectedRuntime, num);
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
   };
 
   const handleCloseTab = (id: string) => {
     const target = tabs.find((t) => t.id === id);
-    if (target && !target.isPrimary) {
-      closingTabIdsRef.current.add(id);
+    if (!target) return;
+    if (!target.isPrimary) closingTabIdsRef.current.add(id);
+    const next = tabs.filter((t) => t.id !== id);
+    setTabs(next);
+    if (activeTabId === id) {
+      const fallback = next.findLast((t) => t.runtimeId === target.runtimeId) ?? next.at(-1);
+      if (fallback) selectTab(fallback);
+      else setActiveTabId(null);
     }
-    setTabs((prev) => {
-      const next = prev.filter((t) => t.id !== id);
-      if (activeTabId === id) {
-        setActiveTabId(next[next.length - 1]?.id ?? null);
-      }
-      return next;
-    });
   };
-
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
-  const activeTabIsLive = Boolean(activeTab && liveIds.has(activeTab.runtimeId));
 
   const handleRelaunchFromTab = async (tab: TermTab) => {
     const notice: PreemptedRuntimeNotice =
@@ -440,7 +133,8 @@ export const TerminalWorkspace: React.FC = () => {
             return (
               <div
                 key={tab.id}
-                onClick={() => setActiveTabId(tab.id)}
+                aria-current={active ? 'true' : undefined}
+                onClick={() => selectTab(tab)}
                 className={`relative flex shrink-0 cursor-pointer items-center gap-2 rounded-full px-3.5 py-1 text-[13.5px] transition-colors ${
                   active
                     ? 'font-semibold text-[var(--text-primary)]'
@@ -477,7 +171,7 @@ export const TerminalWorkspace: React.FC = () => {
           })}
           <button
             type="button"
-            disabled={!selectedRuntime}
+            disabled={selectedRuntime?.status !== 'connected'}
             onClick={handleNewTab}
             title="新建终端标签"
             className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--row-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
@@ -526,11 +220,12 @@ export const TerminalWorkspace: React.FC = () => {
             {accounts.length === 0 ? (
               <p>请先点击左上角「登录 Google」，授权后即可一键开卡并连接终端。</p>
             ) : !selectedRuntime ? (
-              <p>当前未连接实例，点击顶栏「+ 新建实例」或按 Ctrl+K 快速启动。</p>
+              <p>当前未连接实例，点击顶栏「+ 新建实例」即可启动。</p>
             ) : (
               <button
                 type="button"
-                onClick={handleOpenPrimaryTab}
+                onClick={handleNewTab}
+                disabled={selectedRuntime.status !== 'connected'}
                 className="glass-btn-primary rounded-full px-5 py-2.5 text-[14.5px] font-semibold"
               >
                 打开终端
@@ -538,17 +233,19 @@ export const TerminalWorkspace: React.FC = () => {
             )}
           </div>
         ) : (
-          tabs.map((tab) => (
-            <TerminalPane
-              key={tab.id}
-              tab={tab}
-              active={tab.id === activeTabId}
-              theme={theme}
-              darkTerminalOnLight={darkTerminalOnLight}
-              runtimeLive={liveIds.has(tab.runtimeId)}
-              closingTabIdsRef={closingTabIdsRef}
-            />
-          ))
+          <Suspense fallback={<div className="p-4 text-sm text-[var(--text-muted)]">正在加载终端…</div>}>
+            {tabs.map((tab) => (
+              <TerminalPane
+                key={tab.id}
+                tab={tab}
+                active={tab.id === activeTabId}
+                theme={theme}
+                darkTerminalOnLight={darkTerminalOnLight}
+                runtimeLive={liveIds.has(tab.runtimeId)}
+                closingTabIdsRef={closingTabIdsRef}
+              />
+            ))}
+          </Suspense>
         )}
       </div>
     </section>

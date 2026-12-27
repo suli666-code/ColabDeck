@@ -30,8 +30,8 @@ import {
 export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
   const transfers = useTransfers();
 
-  const [rootMode, setRootMode] = useState<RootMode>('ssd');
-  const [currentPath, setCurrentPath] = useState('/content');
+  const [rootMode, setRootMode] = useState<RootMode>(selectedRuntime?.driveMounted ? 'workspace' : 'ssd');
+  const [currentPath, setCurrentPath] = useState(ROOT_PATHS[rootMode]);
   const [query, setQuery] = useState('');
   const [fileSort, setFileSort] = useState<FileSort>(() => {
     try {
@@ -90,16 +90,11 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
   const dirCacheRef = useRef<Map<string, DirCacheEntry>>(new Map());
   const tabPathsRef = useRef<Record<RootMode, string>>({ ...ROOT_PATHS });
   const listAbortRef = useRef<AbortController | null>(null);
-  const activeViewRef = useRef({
-    runtimeId: selectedRuntimeId,
-    channel,
-    path: normalizeEntryPath(currentPath),
-  });
-  activeViewRef.current = {
-    runtimeId: selectedRuntimeId,
-    channel,
-    path: normalizeEntryPath(currentPath),
-  };
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const viewKey = selectedRuntimeId && !driveUnmounted
+    ? makeDirCacheKey(selectedRuntimeId, channel, currentPath)
+    : '';
+  const activeViewRef = useRef<string | null>(null);
   const reconcileTimersRef = useRef<Set<number>>(new Set());
   const confirmPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
@@ -108,10 +103,6 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
   const newFolderInputRef = useRef<HTMLInputElement | null>(null);
   const newFolderHandledRef = useRef(false);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
-  const deletingRef = useRef(false);
-  const loadFilesRef = useRef<
-    (options?: { silent?: boolean; forceLoading?: boolean }) => Promise<void>
-  >(async () => undefined);
 
   const clearReconcileTimers = useCallback(() => {
     for (const timerId of reconcileTimersRef.current) {
@@ -120,12 +111,16 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     reconcileTimersRef.current.clear();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeViewRef.current = viewKey;
+    setPreview(null);
     return () => {
+      activeViewRef.current = null;
       clearReconcileTimers();
       listAbortRef.current?.abort();
+      previewAbortRef.current?.abort();
     };
-  }, [clearReconcileTimers]);
+  }, [viewKey, clearReconcileTimers]);
 
   const reconcileTombstones = useCallback(
     (runtimeId: string, dirPath: string, fetchedEntries: DriveEntry[], now = Date.now()) => {
@@ -195,13 +190,11 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (selectedRuntimeId !== prevRuntimeIdRef.current) {
       prevRuntimeIdRef.current = selectedRuntimeId;
       prevMountedRef.current = driveMounted;
       manualNavRef.current = false;
-      listAbortRef.current?.abort();
-      listAbortRef.current = null;
       dirCacheRef.current.clear();
       tabPathsRef.current = { ...ROOT_PATHS };
       setLoadingInitial(false);
@@ -253,6 +246,8 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
 
   const loadFiles = useCallback(
     async (options?: { silent?: boolean; forceLoading?: boolean }) => {
+      // Older upload and mutation callbacks may still hold this function after navigation.
+      if (viewKey !== activeViewRef.current) return;
       const seq = ++loadSeqRef.current;
       const isForeground = !options?.silent;
       const fgSeq = isForeground ? ++foregroundLoadSeqRef.current : 0;
@@ -297,15 +292,15 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
           signal,
         });
 
+        if (signal?.aborted || seq !== loadSeqRef.current || viewKey !== activeViewRef.current) return;
         reconcileTombstones(selectedRuntimeId, currentPath, res.entries);
         const filtered = filterTombstonedEntries(selectedRuntimeId, res.entries);
         writeDirCache(cacheKey, filtered);
 
-        if (seq !== loadSeqRef.current) return;
         setEntries(filtered);
         setLoadingInitial(false);
       } catch (err) {
-        if (isAbortError(err) || seq !== loadSeqRef.current) return;
+        if (isAbortError(err) || seq !== loadSeqRef.current || viewKey !== activeViewRef.current) return;
         if (isForeground) {
           if (!cached) setEntries([]);
           setLoadingInitial(false);
@@ -318,6 +313,7 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
       }
     },
     [
+      viewKey,
       selectedRuntimeId,
       driveMounted,
       rootMode,
@@ -329,9 +325,7 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     ],
   );
 
-  loadFilesRef.current = loadFiles;
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     void loadFiles();
   }, [loadFiles]);
 
@@ -354,43 +348,32 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     const controller = new AbortController();
     const now = Date.now();
     const toFetch = targets.filter((target) => {
-      const active = activeViewRef.current;
-      if (
-        active.runtimeId === selectedRuntimeId &&
-        active.channel === target.channel &&
-        active.path === normalizeEntryPath(target.path)
-      ) {
-        return false;
-      }
-      const cached = dirCacheRef.current.get(
-        makeDirCacheKey(selectedRuntimeId, target.channel, target.path),
-      );
+      const key = makeDirCacheKey(selectedRuntimeId, target.channel, target.path);
+      if (activeViewRef.current === key) return false;
+      const cached = dirCacheRef.current.get(key);
       return !cached || now - cached.updatedAt > PRELOAD_FRESH_MS;
     });
     if (toFetch.length === 0) return () => controller.abort();
 
     void Promise.allSettled(
       toFetch.map(async (target) => {
+        const key = makeDirCacheKey(selectedRuntimeId, target.channel, target.path);
+        const cached = dirCacheRef.current.get(key);
         const res = await api.listFiles({
           channel: target.channel,
           runtimeId: selectedRuntimeId,
           path: target.path,
           signal: controller.signal,
         });
-        if (controller.signal.aborted) return;
-        const key = makeDirCacheKey(selectedRuntimeId, target.channel, target.path);
+        // Preloads only warm an unchanged, inactive directory cache.
+        if (
+          controller.signal.aborted ||
+          key === activeViewRef.current ||
+          dirCacheRef.current.get(key) !== cached
+        ) return;
         reconcileTombstones(selectedRuntimeId, target.path, res.entries);
         const filtered = filterTombstonedEntries(selectedRuntimeId, res.entries);
         writeDirCache(key, filtered);
-        const active = activeViewRef.current;
-        if (
-          active.runtimeId === selectedRuntimeId &&
-          active.channel === target.channel &&
-          active.path === normalizeEntryPath(target.path)
-        ) {
-          setEntries(filtered);
-          setLoadingInitial(false);
-        }
       }),
     );
     return () => controller.abort();
@@ -402,7 +385,7 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     writeDirCache,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSelectedPaths(new Set());
     setSelectionAnchorPath(null);
     setContextMenu(null);
@@ -410,9 +393,8 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     setRenameDraft('');
     setCreatingFolder(false);
     setNewFolderDraft('');
-    if (!deletingRef.current) setConfirmDelete(null);
-    clearReconcileTimers();
-  }, [selectedRuntimeId, rootMode, currentPath, clearReconcileTimers]);
+    setConfirmDelete(null);
+  }, [selectedRuntimeId, rootMode, currentPath, driveUnmounted]);
 
   useEffect(() => {
     setSelectedPaths((prev) => {
@@ -515,22 +497,30 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     return () => window.cancelAnimationFrame(rafId);
   }, [creatingFolder]);
 
-  // Refresh listing when transfers finish
+  // A local upload refreshes its own directory after the HTTP response.
+  // Only refresh here for transfers initiated by other clients.
   useEffect(() => {
     if (!selectedRuntimeId) return;
-    let newlyCompleted = false;
+    const completed = new Set<string>();
+    let refresh = false;
     for (const task of transfers) {
+      if (task.status !== 'completed') continue;
+      completed.add(task.id);
       if (
-        task.runtimeId === selectedRuntimeId &&
-        task.status === 'completed' &&
-        !seenCompletedRef.current.has(task.id)
-      ) {
-        seenCompletedRef.current.add(task.id);
-        newlyCompleted = true;
-      }
+        task.runtimeId !== selectedRuntimeId ||
+        seenCompletedRef.current.has(task.id) ||
+        abortControllersRef.current.has(task.id)
+      ) continue;
+      const dir = task.mode === 'archive_bundle'
+        ? task.targetPath
+        : task.targetPath.slice(0, task.targetPath.lastIndexOf('/')) || '/';
+      const key = makeDirCacheKey(task.runtimeId, task.channel, dir);
+      dirCacheRef.current.delete(key);
+      if (key === viewKey) refresh = true;
     }
-    if (newlyCompleted) void loadFiles();
-  }, [transfers, selectedRuntimeId, loadFiles]);
+    seenCompletedRef.current = completed;
+    if (refresh) void loadFiles({ silent: true });
+  }, [transfers, selectedRuntimeId, viewKey, loadFiles]);
 
   const handleMountDrive = async () => {
     if (!selectedRuntimeId) return;
@@ -642,14 +632,19 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
 
   const handlePreview = async (filePath: string) => {
     if (!selectedRuntimeId) return;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
     try {
       const res = await api.previewFile({
         channel,
         runtimeId: selectedRuntimeId,
         path: filePath,
+        signal: controller.signal,
       });
-      setPreview(res);
+      if (!controller.signal.aborted) setPreview(res);
     } catch (err) {
+      if (controller.signal.aborted) return;
       pushToast('error', err instanceof Error ? err.message : '无法预览文件');
     }
   };
@@ -739,6 +734,7 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
       recentlyDeletedRef.current.delete(`${selectedRuntimeId}:${normalizeEntryPath(newPath)}`);
       dirCacheRef.current.delete(makeDirCacheKey(selectedRuntimeId, channel, currentPath));
       invalidateSubtreeCache(selectedRuntimeId, entry.path);
+      if (viewKey !== activeViewRef.current) return;
       setEntries((prev) =>
         prev.map((item) =>
           item.path === entry.path
@@ -759,6 +755,7 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
       void loadFiles({ silent: true });
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : '重命名失败');
+      if (viewKey !== activeViewRef.current) return;
       setRenamingEntry(null);
       setRenameDraft('');
     } finally {
@@ -811,14 +808,17 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
       await api.createDirectory({ channel, runtimeId: selectedRuntimeId, path: targetPath });
       recentlyDeletedRef.current.delete(`${selectedRuntimeId}:${normalizeEntryPath(targetPath)}`);
       dirCacheRef.current.delete(makeDirCacheKey(selectedRuntimeId, channel, currentPath));
+      pushToast('success', `已创建文件夹 ${trimmed}`);
+      if (viewKey !== activeViewRef.current) return;
       setCreatingFolder(false);
       setNewFolderDraft('');
       await loadFiles({ silent: true });
+      if (viewKey !== activeViewRef.current) return;
       setSelectedPaths(new Set([targetPath]));
       setSelectionAnchorPath(targetPath);
-      pushToast('success', `已创建文件夹 ${trimmed}`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : '新建文件夹失败');
+      if (viewKey !== activeViewRef.current) return;
       setCreatingFolder(false);
       setNewFolderDraft('');
     } finally {
@@ -844,7 +844,6 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
     const targetDir = normalizeEntryPath(currentPath);
 
     setDeleting(true);
-    deletingRef.current = true;
     const succeeded: DriveEntry[] = [];
     const errors: string[] = [];
 
@@ -858,6 +857,7 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
         }
       }
 
+      if (errors.length > 0) pushToast('error', errors.join('；'));
       if (succeeded.length > 0) {
         const deletedSet = new Set(succeeded.map((item) => normalizeEntryPath(item.path)));
         const expiresAt = Date.now() + DELETE_TOMBSTONE_TTL_MS;
@@ -885,6 +885,13 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
           );
         }
 
+        if (errors.length === 0) {
+          pushToast(
+            'info',
+            succeeded.length === 1 ? `已删除 ${succeeded[0].name}` : `已删除 ${succeeded.length} 项`,
+          );
+        }
+        if (viewKey !== activeViewRef.current) return;
         setEntries((prev) => prev.filter((item) => !deletedSet.has(normalizeEntryPath(item.path))));
         setSelectedPaths((prev) => {
           const next = new Set(prev);
@@ -896,7 +903,7 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
           const timerId = window.setTimeout(() => {
             reconcileTimersRef.current.delete(timerId);
             if (!tombstoneKeys.some((key) => recentlyDeletedRef.current.has(key))) return;
-            void loadFilesRef.current({ silent: true });
+            void loadFiles({ silent: true });
           }, delayMs);
           reconcileTimersRef.current.add(timerId);
         };
@@ -909,23 +916,14 @@ export function useDirectoryBrowser(selectedRuntime: RuntimeInstance | null) {
           for (const key of tombstoneKeys) {
             if (recentlyDeletedRef.current.delete(key)) hadAny = true;
           }
-          if (hadAny) void loadFilesRef.current({ silent: true });
+          if (hadAny) void loadFiles({ silent: true });
         }, DELETE_TOMBSTONE_TTL_MS + 300);
         reconcileTimersRef.current.add(finalTimerId);
-
-        if (errors.length === 0) {
-          pushToast(
-            'info',
-            succeeded.length === 1 ? `已删除 ${succeeded[0].name}` : `已删除 ${succeeded.length} 项`,
-          );
-        }
       }
 
-      if (errors.length > 0) pushToast('error', errors.join('；'));
-      setConfirmDelete(null);
+      if (viewKey === activeViewRef.current) setConfirmDelete(null);
     } finally {
       setDeleting(false);
-      deletingRef.current = false;
     }
   };
 

@@ -16,6 +16,49 @@ import { assertSafeRemotePath } from '../colab/path-guard.js';
 import type { AppContext } from '../context.js';
 import { sanitizeRelativePath, type TarEntryInput } from '../services/tar-archive.js';
 
+const MAX_BUNDLE_FILES = 10_000;
+export const uploadLimits = {
+  fileSize: 4 * 1024 * 1024 * 1024,
+  fieldSize: 16 * 1024 * 1024,
+  files: MAX_BUNDLE_FILES,
+  // Multipart parsers count both files and metadata toward the parts limit.
+  parts: MAX_BUNDLE_FILES + 16,
+};
+
+function parseManifest(value: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new ColabApiError('VALIDATION_ERROR', 'Invalid manifest JSON', 400);
+  }
+  return z.array(z.string()).max(MAX_BUNDLE_FILES).parse(parsed);
+}
+
+function applyManifest(entries: TarEntryInput[], manifest: string[] | null): void {
+  if (manifest && manifest.length !== entries.length) {
+    throw new ColabApiError('VALIDATION_ERROR', 'Manifest length must match uploaded file count', 400);
+  }
+  const paths = new Set<string>();
+  for (const [index, entry] of entries.entries()) {
+    const relativePath = sanitizeRelativePath(manifest?.[index] ?? entry.relativePath);
+    if (paths.has(relativePath)) {
+      throw new ColabApiError('VALIDATION_ERROR', `Duplicate upload path: ${relativePath}`, 400);
+    }
+    paths.add(relativePath);
+    entry.relativePath = relativePath;
+  }
+  for (const file of paths) {
+    let parent = path.posix.dirname(file);
+    while (parent !== '.') {
+      if (paths.has(parent)) {
+        throw new ColabApiError('VALIDATION_ERROR', `Upload path is both a file and directory: ${parent}`, 400);
+      }
+      parent = path.posix.dirname(parent);
+    }
+  }
+}
+
 function isAbortError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
 }
@@ -193,12 +236,10 @@ export function registerDriveRoutes(fastify: FastifyInstance, ctx: AppContext): 
         const safeName = path.posix.basename((data.filename || 'upload.bin').replace(/\\/g, '/'));
         const targetPath = explicitPath || `${dirPath.replace(/\/+$/, '')}/${safeName}`;
         const transferId = fields.transferId?.value ? String(fields.transferId.value) : undefined;
-        const parsedTotal =
-          fields.totalBytes?.value !== undefined ? Number(fields.totalBytes.value) : undefined;
-        const totalBytes =
-          parsedTotal !== undefined && Number.isFinite(parsedTotal) && parsedTotal >= 0
-            ? parsedTotal
-            : undefined;
+        const totalBytes = z.coerce.number().int().nonnegative().optional().parse(fields.totalBytes?.value);
+        if (totalBytes !== undefined && totalBytes > uploadLimits.fileSize) {
+          throw new ColabApiError('VALIDATION_ERROR', 'File exceeds upload size limit', 413);
+        }
 
         const result = await ctx.driveSync.uploadFileStream({
           transferId,
@@ -247,12 +288,14 @@ export function registerDriveRoutes(fastify: FastifyInstance, ctx: AppContext): 
     let dirPathRaw = '';
     let bundleNameRaw = '';
     let manifestList: string[] | null = null;
-    let fileIndex = 0;
     const entries: TarEntryInput[] = [];
 
     try {
       for await (const part of req.parts()) {
         if (part.type === 'field') {
+          if (part.valueTruncated) {
+            throw new ColabApiError('VALIDATION_ERROR', 'Upload field exceeds size limit', 413);
+          }
           const val = String(part.value ?? '');
           switch (part.fieldname) {
             case 'transferId':
@@ -270,30 +313,28 @@ export function registerDriveRoutes(fastify: FastifyInstance, ctx: AppContext): 
             case 'bundleName':
               bundleNameRaw = val;
               break;
-            case 'manifest': {
-              const parsed = JSON.parse(val) as unknown;
-              if (!Array.isArray(parsed) || !parsed.every((p) => typeof p === 'string')) {
-                throw new ColabApiError('VALIDATION_ERROR', 'Invalid manifest JSON array', 400);
+            case 'manifest':
+              if (manifestList !== null) {
+                throw new ColabApiError('VALIDATION_ERROR', 'Multiple upload manifests', 400);
               }
-              manifestList = parsed;
+              manifestList = parseManifest(val);
               break;
-            }
           }
           continue;
         }
 
         try {
-          const rawRel = manifestList?.[fileIndex] ?? part.filename ?? `file_${fileIndex}`;
-          fileIndex += 1;
-          const relPath = sanitizeRelativePath(rawRel);
-          const localFilePath = path.join(stagingDir, ...relPath.split('/'));
-          await fs.promises.mkdir(path.dirname(localFilePath), { recursive: true });
-          await pipeline(part.file, fs.createWriteStream(localFilePath));
-          const st = await fs.promises.stat(localFilePath);
+          // Remote names can differ only in case or match the archive's own filename.
+          const localFilePath = path.join(stagingDir, `part-${entries.length}`);
+          const output = fs.createWriteStream(localFilePath);
+          await pipeline(part.file, output);
+          if (part.file.truncated) {
+            throw new ColabApiError('VALIDATION_ERROR', 'File exceeds upload size limit', 413);
+          }
           entries.push({
-            relativePath: relPath,
+            relativePath: part.filename ?? `file_${entries.length}`,
             filePath: localFilePath,
-            size: st.size,
+            size: output.bytesWritten,
           });
         } catch (err) {
           part.file.resume();
@@ -308,6 +349,7 @@ export function registerDriveRoutes(fastify: FastifyInstance, ctx: AppContext): 
       if (entries.length === 0) {
         throw new ColabApiError('VALIDATION_ERROR', 'No files included in bundle upload', 400);
       }
+      applyManifest(entries, manifestList);
       const dirPath =
         dirPathRaw || (channel === 'runtime_drive' ? '/content/drive/MyDrive' : '/content');
       const bundleName = bundleNameRaw || `${entries.length} 个文件`;

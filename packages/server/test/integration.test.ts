@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ServerEvent } from '@colab-deck/shared';
+import { ConnectRuntimeSchema, type ServerEvent } from '@colab-deck/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { buildServerApp } from '../src/app.js';
@@ -23,6 +23,36 @@ afterEach(() => {
 });
 
 describe('ColabDeck end-to-end integration', () => {
+  it('replays outstanding Drive authorizations when the event client reconnects', async () => {
+    const app = await buildServerApp({
+      configOverrides: { dataDir: makeTempDir('colabdeck-replay-'), initialMockMode: true },
+      startBackground: false,
+    });
+    let ws: WebSocket | undefined;
+    try {
+      const address = await app.fastify.listen({ host: '127.0.0.1', port: 0 });
+      const rt = await app.runtimeService.connectRuntime(ConnectRuntimeSchema.parse({}));
+      const consent = await app.driveSync.mountDrive(rt.id);
+      expect(consent.status).toBe('auth_required');
+      const events: ServerEvent[] = [];
+      const client = new WebSocket(`${address.replace(/^http/, 'ws')}/ws/events`);
+      ws = client;
+      await new Promise<void>((resolve, reject) => {
+        client.once('error', reject);
+        client.on('message', (raw) => events.push(JSON.parse(raw.toString()) as ServerEvent));
+        // The server writes the initial snapshot before replying to this ping.
+        client.once('open', () => client.ping());
+        client.once('pong', () => resolve());
+      });
+      expect(events.filter((event) => event.type === 'drive.auth_required')).toEqual([
+        expect.objectContaining({ runtimeId: rt.id, consentUrl: consent.consentUrl }),
+      ]);
+    } finally {
+      ws?.close();
+      await app.close();
+    }
+  });
+
   it('runs full lifecycle: CSRF guard -> fallback connect -> telemetry/kill -> drive mount & file CRUD -> terminal -> release -> ledger export', async () => {
     const dir = makeTempDir('colabdeck-e2e-');
     const app = await buildServerApp({

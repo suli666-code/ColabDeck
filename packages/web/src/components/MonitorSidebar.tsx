@@ -1,8 +1,8 @@
-import type { TelemetrySnapshot } from '@colab-deck/shared';
 import { Cpu, HardDrive, Lock, ShieldCheck, Skull, Thermometer, Zap } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import {
+  mergeRuntimeTelemetry,
   pushToast,
   useRuntimeTelemetry,
   useSelectedRuntime,
@@ -38,28 +38,18 @@ const LiquidMeter: React.FC<{
 export const MonitorSidebar: React.FC = () => {
   const selectedRuntime = useSelectedRuntime();
   const runtimeId = selectedRuntime?.id ?? null;
-  const liveTicks = useRuntimeTelemetry(runtimeId);
-
-  const [history, setHistory] = useState<TelemetrySnapshot[]>([]);
-  const [latest, setLatest] = useState<TelemetrySnapshot | null>(null);
+  const history = useRuntimeTelemetry(runtimeId);
+  const latest = history.at(-1);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!runtimeId) {
-      setHistory([]);
-      setLatest(null);
-      return;
-    }
-    if (selectedRuntime?.status !== 'connected') {
-      return;
-    }
+    if (!runtimeId || selectedRuntime?.status !== 'connected') return;
     let cancelled = false;
     void api
       .getTelemetry(runtimeId, true)
       .then((res) => {
         if (cancelled) return;
-        setLatest(res.latest);
-        setHistory(res.history);
+        mergeRuntimeTelemetry(runtimeId, res.latest ? [...res.history, res.latest] : res.history);
       })
       .catch(() => undefined);
     return () => {
@@ -67,23 +57,12 @@ export const MonitorSidebar: React.FC = () => {
     };
   }, [runtimeId, selectedRuntime?.status]);
 
-  useEffect(() => {
-    if (!runtimeId || liveTicks.length === 0) return;
-    setHistory((prev) => {
-      const seen = new Set(prev.map((p) => p.timestamp));
-      const added = liveTicks.filter((t) => !seen.has(t.timestamp));
-      if (added.length === 0) return prev;
-      return [...prev, ...added].slice(-60);
-    });
-    setLatest(liveTicks[liveTicks.length - 1]);
-  }, [runtimeId, liveTicks]);
-
   const handleKill = async (pid: number, signal: 'SIGTERM' | 'SIGKILL') => {
-    if (!runtimeId) return;
+    if (!runtimeId || latest?.runtimeId !== runtimeId || selectedRuntime?.status !== 'connected') return;
     setBusy(true);
     try {
       const res = await api.killProcess(runtimeId, pid, signal);
-      setLatest(res.telemetry);
+      mergeRuntimeTelemetry(runtimeId, [res.telemetry]);
       pushToast('success', `已向 PID ${pid} 发送 ${signal}`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : '终止进程失败');

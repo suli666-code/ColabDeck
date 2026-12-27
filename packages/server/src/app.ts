@@ -23,7 +23,7 @@ import type { AppContext, DesktopHooks } from './context.js';
 import { ColabDeckDb } from './db/sqlite.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerAutomationRoutes } from './routes/automation.js';
-import { registerDriveRoutes } from './routes/drive.js';
+import { registerDriveRoutes, uploadLimits } from './routes/drive.js';
 import { registerLedgerRoutes } from './routes/ledger.js';
 import { registerRuntimeRoutes } from './routes/runtimes.js';
 import { registerSettingsRoutes } from './routes/settings.js';
@@ -234,13 +234,7 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
   const fastify = Fastify({ logger: false });
 
   await fastify.register(fastifyWebsocket);
-  await fastify.register(fastifyMultipart, {
-    limits: {
-      fileSize: 4 * 1024 * 1024 * 1024,
-      files: 10000,
-      fieldSize: 16 * 1024 * 1024,
-    },
-  });
+  await fastify.register(fastifyMultipart, { limits: uploadLimits });
 
   // Strict loopback Host & Origin CSRF protection
   fastify.addHook('onRequest', async (req, reply) => {
@@ -349,6 +343,9 @@ export async function buildServerApp(options: ServerAppOptions = {}): Promise<Co
     sendJson({ type: 'accounts.updated', accounts: accounts.listAccounts() });
     sendJson({ type: 'drive.credentials_updated', credentials: driveCredentials.listCredentials() });
     sendJson({ type: 'runtimes.updated', runtimes: runtimeService.getAllRuntimes() });
+    for (const auth of driveSync.listPendingDriveAuthorizations()) {
+      sendJson({ type: 'drive.auth_required', ...auth });
+    }
     sendJson({ type: 'ledger.updated', summary: ledger.getSummary() });
     for (const task of driveSync.listTransfers()) {
       sendJson({ type: 'transfer.updated', task });

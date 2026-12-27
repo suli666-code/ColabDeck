@@ -27,9 +27,6 @@ export function registerRuntimeRoutes(fastify: FastifyInstance, ctx: AppContext)
   fastify.post('/api/runtimes/connect', async (req) => {
     const input = ConnectRuntimeSchema.parse(req.body ?? {});
     const runtime = await ctx.runtimeService.connectRuntime(input);
-    if (ctx.runtimeService.isBackgroundEnabled()) {
-      void ctx.telemetryService.fetchNow(runtime.id, 'baseline').catch(() => undefined);
-    }
     if (input.waitForDriveMount && ctx.driveCredentials.hasCredentialForAccount(runtime.accountId)) {
       await ctx.driveSync
         .waitForAutoMount(runtime.id, input.driveMountWaitTimeoutMs ?? 45_000)

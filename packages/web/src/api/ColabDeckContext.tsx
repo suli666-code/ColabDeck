@@ -79,19 +79,21 @@ export const ColabDeckProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
 
       ws.onopen = () => {
+        if (disposed) return;
         retryAttempt = 0;
-        workbenchStore.setState({ wsConnected: true });
+        // The server replays the pending authorizations for this connection.
+        workbenchStore.setState({ wsConnected: true, pendingDriveAuths: [] });
       };
 
       ws.onclose = () => {
+        if (disposed) return;
         workbenchStore.setState({ wsConnected: false });
-        if (!disposed) {
-          const delay = Math.min(8000, 1200 * Math.pow(1.4, retryAttempt++));
-          reconnectTimer = window.setTimeout(connect, delay);
-        }
+        const delay = Math.min(8000, 1200 * Math.pow(1.4, retryAttempt++));
+        reconnectTimer = window.setTimeout(connect, delay);
       };
 
       ws.onmessage = (ev) => {
+        if (disposed) return;
         try {
           const event = JSON.parse(String(ev.data)) as ServerEvent;
           handleServerEvent(event);

@@ -12,6 +12,10 @@ export class TelemetryService {
   private readonly runtimeService: RuntimeService;
   private readonly eventBus: EventBus;
   private readonly historyByRuntime = new Map<string, TelemetrySnapshot[]>();
+  private readonly inFlight = new Map<
+    string,
+    { mode: 'baseline' | 'deep'; request: Promise<TelemetrySnapshot> }
+  >();
   private readonly tickCountByRuntime = new Map<string, number>();
   private readonly lastKeepAliveAtByRuntime = new Map<string, number>();
   private readonly maxHistoryPoints = 60;
@@ -39,6 +43,7 @@ export class TelemetryService {
   }
 
   stop(): void {
+    this.inFlight.clear();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -60,6 +65,7 @@ export class TelemetryService {
   }
 
   clearRuntime(runtimeId: string): void {
+    this.inFlight.delete(runtimeId);
     this.historyByRuntime.delete(runtimeId);
     this.tickCountByRuntime.delete(runtimeId);
     this.lastKeepAliveAtByRuntime.delete(runtimeId);
@@ -77,14 +83,34 @@ export class TelemetryService {
 
   async fetchNow(runtimeId: string, mode: 'baseline' | 'deep' = 'deep'): Promise<TelemetrySnapshot> {
     const rt = this.runtimeService.getRuntime(runtimeId);
-    if (!rt) {
+    if (rt?.status !== 'connected') {
       throw new ColabApiError('RUNTIME_NOT_FOUND', `Runtime ${runtimeId} not found`, 404);
     }
+    const pending = this.inFlight.get(runtimeId);
+    if (pending && (pending.mode === 'deep' || mode === 'baseline')) return pending.request;
+
+    const isCurrent = () => this.inFlight.get(runtimeId)?.request === request;
+    const request: Promise<TelemetrySnapshot> = this.collectSnapshot(runtimeId, mode, isCurrent);
+    this.inFlight.set(runtimeId, { mode, request });
     try {
-      const adapter = this.getAdapter();
+      return await request;
+    } finally {
+      if (isCurrent()) this.inFlight.delete(runtimeId);
+    }
+  }
+
+  private async collectSnapshot(
+    runtimeId: string,
+    mode: 'baseline' | 'deep',
+    isCurrent: () => boolean,
+  ): Promise<TelemetrySnapshot> {
+    const adapter = this.getAdapter();
+    try {
       const snap = await adapter.getTelemetry(runtimeId, mode);
-      // A response from before disconnect must not restart work on a closed kernel.
-      if (this.runtimeService.getRuntime(runtimeId)?.status !== 'connected') return snap;
+      // A deep sample or a post-kill refresh supersedes an older poll.
+      if (!isCurrent() || this.runtimeService.getRuntime(runtimeId)?.status !== 'connected') {
+        return this.getLatest(runtimeId) ?? snap;
+      }
       const active = Boolean(snap.hasActiveWorkload);
       if (active) {
         snap.keepAliveActive = true;
@@ -99,10 +125,10 @@ export class TelemetryService {
       this.recordSnapshot(snap);
       return snap;
     } catch (err) {
-      if (
+      const needsVerification =
         (err instanceof ColabApiError && (err.code === 'RUNTIME_NOT_FOUND' || err.code === 'REAUTH_REQUIRED')) ||
-        (err instanceof ContentsHttpError && (err.status === 404 || err.status === 401))
-      ) {
+        (err instanceof ContentsHttpError && (err.status === 404 || err.status === 401));
+      if (isCurrent() && needsVerification) {
         await this.runtimeService.verifyRuntimePresence(runtimeId);
       }
       throw err;
@@ -115,6 +141,7 @@ export class TelemetryService {
     signal: 'SIGTERM' | 'SIGKILL',
   ): Promise<TelemetrySnapshot> {
     await this.getAdapter().killProcess(runtimeId, pid, signal);
+    this.inFlight.delete(runtimeId);
     return this.fetchNow(runtimeId, 'deep');
   }
 

@@ -9,6 +9,7 @@ import type {
   TransferTask,
 } from '@colab-deck/shared';
 import type { ColabBackendAdapter } from '../colab/adapter.js';
+import { ColabApiError } from '../colab/errors.js';
 import { assertDeletablePath, assertMutablePath, assertSafeRemotePath, assertValidEntryName } from '../colab/path-guard.js';
 import { DEFAULT_UPLOAD_CHUNK_BYTES } from '../colab/runtime-proxy.js';
 import type { EventBus } from './event-bus.js';
@@ -23,6 +24,25 @@ function isAbortError(err: unknown): boolean {
 
 function isTerminalStatus(status: TransferTask['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+async function* checkedUpload(
+  stream: AsyncIterable<Buffer> & { truncated?: boolean },
+  expectedBytes?: number,
+): AsyncGenerator<Buffer> {
+  let received = 0;
+  for await (const chunk of stream) {
+    if (stream.truncated) break;
+    received += chunk.length;
+    if (expectedBytes !== undefined && received > expectedBytes) break;
+    yield chunk;
+  }
+  if (stream.truncated) {
+    throw new ColabApiError('VALIDATION_ERROR', 'File exceeds upload size limit', 413);
+  }
+  if (expectedBytes !== undefined && received !== expectedBytes) {
+    throw new ColabApiError('VALIDATION_ERROR', 'Uploaded file size does not match totalBytes', 400);
+  }
 }
 
 const TRANSFER_THROTTLE_MS = 80;
@@ -148,12 +168,22 @@ export class DriveSyncService {
       return false;
     }
     entry.abortController.abort();
-    entry.task.status = 'cancelled';
-    entry.task.speedBytesPerSec = 0;
-    entry.task.message = '已取消';
-    entry.task.updatedAt = new Date().toISOString();
-    this.emitTransfer(entry.task);
+    this.finishTransferError(entry.task, entry.abortController.signal.reason);
     return true;
+  }
+
+  private finishTransferError(task: TransferTask, err: unknown): void {
+    if (isTerminalStatus(task.status)) return;
+    const cancelled = isAbortError(err);
+    if (cancelled) {
+      task.message = task.status === 'extracting' ? '已取消，远端可能仍在解压' : '已取消';
+    } else {
+      task.message = err instanceof Error ? err.message : String(err);
+    }
+    task.status = cancelled ? 'cancelled' : 'failed';
+    task.speedBytesPerSec = 0;
+    task.updatedAt = new Date().toISOString();
+    this.emitTransfer(task);
   }
 
   private stopAuthPolling(runtimeId: string): void {
@@ -216,6 +246,7 @@ export class DriveSyncService {
   }
 
   stop(): void {
+    for (const id of this.transfers.keys()) this.cancelTransfer(id);
     for (const timer of this.authPollTimers.values()) {
       clearInterval(timer);
     }
@@ -232,6 +263,10 @@ export class DriveSyncService {
 
   isMounting(runtimeId: string): boolean {
     return this.inFlightMounts.has(runtimeId);
+  }
+
+  listPendingDriveAuthorizations() {
+    return Array.from(this.pendingConsentMeta, ([runtimeId, meta]) => ({ runtimeId, ...meta }));
   }
 
   async mountDrive(runtimeId: string): Promise<{
@@ -281,6 +316,7 @@ export class DriveSyncService {
       status: 'mounting',
     });
 
+    const isDisconnected = () => rt && this.runtimeService.getRuntime(runtimeId)?.status !== 'connected';
     const flight = (async () => {
       let authMeta:
         | { consentUrl: string; fallbackFromRclone?: boolean; fallbackReason?: string }
@@ -290,6 +326,7 @@ export class DriveSyncService {
       let mountedTimings: DriveMountTimings | undefined;
       const result = await this.getAdapter().mountDrive(runtimeId, {
         onAuthRequired: (url, meta) => {
+          if (isDisconnected()) return;
           authMeta = {
             consentUrl: url,
             fallbackFromRclone: meta?.fallbackFromRclone,
@@ -312,6 +349,7 @@ export class DriveSyncService {
           this.startAuthPolling(runtimeId);
         },
         onMounted: (method, durationMs, timings) => {
+          if (isDisconnected()) return;
           mountedMethod = method;
           mountedDurationMs = durationMs;
           mountedTimings = timings;
@@ -333,6 +371,7 @@ export class DriveSyncService {
           this.onWorkspaceReady?.(runtimeId);
         },
         onCancelled: () => {
+          if (isDisconnected()) return;
           this.stopAuthPolling(runtimeId);
           this.pendingConsentMeta.delete(runtimeId);
           this.eventBus.emit({
@@ -343,6 +382,7 @@ export class DriveSyncService {
           });
         },
         onError: (msg) => {
+          if (isDisconnected()) return;
           this.stopAuthPolling(runtimeId);
           this.pendingConsentMeta.delete(runtimeId);
           this.eventBus.emit({
@@ -504,7 +544,7 @@ export class DriveSyncService {
         channel: params.channel,
         runtimeId: params.runtimeId,
         filePath: params.filePath,
-        stream: params.stream,
+        stream: checkedUpload(params.stream, params.totalBytes),
         totalBytes: params.totalBytes,
         signal: abortController.signal,
         onProgress: ({ bytesTransferred, chunksCompleted, chunksTotal }) => {
@@ -525,11 +565,7 @@ export class DriveSyncService {
         },
       });
 
-      if (abortController.signal.aborted) {
-        const err = new Error('Transfer aborted');
-        err.name = 'AbortError';
-        throw err;
-      }
+      abortController.signal.throwIfAborted();
 
       task.status = 'completed';
       task.bytesTotal = task.bytesTotal || task.bytesTransferred;
@@ -540,19 +576,8 @@ export class DriveSyncService {
       this.emitTransfer(task);
       return { path: params.filePath, transferId: id };
     } catch (err) {
-      if (isAbortError(err) || abortController.signal.aborted) {
-        task.status = 'cancelled';
-        task.speedBytesPerSec = 0;
-        task.message = '已取消';
-        task.updatedAt = new Date().toISOString();
-        this.emitTransfer(task);
-      } else {
-        task.status = 'failed';
-        task.speedBytesPerSec = 0;
-        task.message = err instanceof Error ? err.message : String(err);
-        task.updatedAt = new Date().toISOString();
-        this.emitTransfer(task);
-      }
+      this.finishTransferError(task, err);
+      abortController.signal.throwIfAborted();
       throw err;
     } finally {
       this.pruneTransfers();
@@ -595,11 +620,11 @@ export class DriveSyncService {
     this.emitTransfer(task);
 
     const localArchivePath = path.join(params.stagingDir, '.bundle.tar.gz');
-    const cleanId = id.replace(/[^a-zA-Z0-9_-]/g, '') || 'bundle';
-    const archiveRemotePath = `${params.dirPath.replace(/\/+$/, '')}/.colabdeck_upload_${cleanId}.tar.gz`;
-    let uploadStarted = false;
+    const adapter = this.getAdapter();
+    let archiveRemotePath: string | undefined;
 
     try {
+      const targetDir = assertSafeRemotePath(params.dirPath);
       let lastPackEmitMs = 0;
       const { archiveBytes } = await writeTarGzFile(params.entries, localArchivePath, {
         signal: abortController.signal,
@@ -615,11 +640,7 @@ export class DriveSyncService {
         },
       });
 
-      if (abortController.signal.aborted) {
-        const err = new Error('Transfer aborted');
-        err.name = 'AbortError';
-        throw err;
-      }
+      abortController.signal.throwIfAborted();
 
       const chunksTotal = Math.max(1, Math.ceil(archiveBytes / DEFAULT_UPLOAD_CHUNK_BYTES));
       task.status = 'uploading';
@@ -631,14 +652,14 @@ export class DriveSyncService {
       task.updatedAt = new Date().toISOString();
       this.emitTransfer(task);
 
-      uploadStarted = true;
+      archiveRemotePath = path.posix.join(targetDir, `.colabdeck_upload_${crypto.randomUUID()}.tar.gz`);
       const uploadStartMs = Date.now();
       let lastUploadEmitMs = 0;
       let lastChunkEmitted = 0;
 
       const rs = fs.createReadStream(localArchivePath);
       try {
-        await this.getAdapter().writeFileStream({
+        await adapter.writeFileStream({
           channel: params.channel,
           runtimeId: params.runtimeId,
           filePath: archiveRemotePath,
@@ -666,11 +687,7 @@ export class DriveSyncService {
         rs.destroy();
       }
 
-      if (abortController.signal.aborted) {
-        const err = new Error('Transfer aborted');
-        err.name = 'AbortError';
-        throw err;
-      }
+      abortController.signal.throwIfAborted();
 
       task.status = 'extracting';
       task.bytesTransferred = archiveBytes;
@@ -679,13 +696,17 @@ export class DriveSyncService {
       task.updatedAt = new Date().toISOString();
       this.emitTransfer(task);
 
-      const { extractedFiles } = await this.getAdapter().extractArchive({
+      const { extractedFiles } = await adapter.extractArchive({
         channel: params.channel,
         runtimeId: params.runtimeId,
         archivePath: archiveRemotePath,
-        targetDir: params.dirPath,
+        targetDir,
         signal: abortController.signal,
       });
+      abortController.signal.throwIfAborted();
+      if (extractedFiles !== params.entries.length) {
+        throw new Error(`Expected ${params.entries.length} files, extracted ${extractedFiles}`);
+      }
 
       task.status = 'completed';
       task.message = `已解压 ${extractedFiles} 个文件`;
@@ -693,14 +714,14 @@ export class DriveSyncService {
       this.emitTransfer(task);
 
       return {
-        targetDir: params.dirPath,
+        targetDir,
         fileCount: extractedFiles,
         transferId: id,
         archiveBytes,
       };
     } catch (err) {
-      if (uploadStarted) {
-        await this.getAdapter()
+      if (archiveRemotePath) {
+        await adapter
           .deletePath({
             channel: params.channel,
             runtimeId: params.runtimeId,
@@ -708,19 +729,8 @@ export class DriveSyncService {
           })
           .catch(() => undefined);
       }
-      if (isAbortError(err) || abortController.signal.aborted) {
-        task.status = 'cancelled';
-        task.speedBytesPerSec = 0;
-        task.message = '已取消';
-        task.updatedAt = new Date().toISOString();
-        this.emitTransfer(task);
-      } else {
-        task.status = 'failed';
-        task.speedBytesPerSec = 0;
-        task.message = err instanceof Error ? err.message : String(err);
-        task.updatedAt = new Date().toISOString();
-        this.emitTransfer(task);
-      }
+      this.finishTransferError(task, err);
+      abortController.signal.throwIfAborted();
       throw err;
     } finally {
       this.pruneTransfers();
